@@ -30,7 +30,7 @@ Version 2.0 speaks **protocol v3** only (a hard cutover from v2).
 
 ## What the relay sees
 
-Messages and requests are end-to-end encrypted. The relay passes on ciphertext it cannot decrypt and holds no keys.
+Messages and requests are end-to-end encrypted. The relay passes on ciphertext it cannot decrypt and holds no message keys.
 
 It is not blind to metadata. While it is running, the relay can see which accounts are connected, when, and from which IP address. While a conversation is open, its memory links the two members; once both have been gone about ten minutes, nothing it keeps names the pair, and waiting blind requests name no one. A first-contact request names its target and is held, with a keyed pair tag, until delivered or for at most 72 hours. Messages for someone who is offline are held encrypted in memory for at most 72 hours and deleted once delivered. The relay writes none of this to its logs. Someone watching the relay live can still see two connected accounts pair at the same moment.
 
