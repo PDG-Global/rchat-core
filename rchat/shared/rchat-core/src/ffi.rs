@@ -6012,21 +6012,26 @@ pub(crate) mod tests {
         assert_eq!(hits, 0, "rchat_generate_identity");
 
         let seed = "cd".repeat(64);
-        let identity = c(&format!(
-            r#"{{"seed":"{seed}","signing_pubkey":"x","agreement_pubkey":"y"}}"#
-        ));
+        // The formatted JSON is bound and wiped after the CString copies it:
+        // a dropped `format!` temporary would linger freed in the heap.
+        let identity_json =
+            format!(r#"{{"seed":"{seed}","signing_pubkey":"x","agreement_pubkey":"y"}}"#);
+        let identity = c(&identity_json);
+        wiped(identity_json);
         let hits = crate::alloc_probe::freed_hex_seed([0xcd; 64], || {
             assert_eq!(unsafe { rchat_validate_identity(identity.as_ptr()) }, 0);
         });
         assert_eq!(hits, 0, "rchat_validate_identity");
         wiped(identity);
 
-        let config = c(&format!(
+        let config_json = format!(
             r#"{{"server_url":"ws://127.0.0.1:9","identity_key_seed":"{seed}",
             "connection_timeout_secs":1,"reconnect_max_attempts":1,"message_retry_count":0,
             "enable_delivery_confirmation":false,"keepalive_interval_secs":30,
             "tls_fingerprint":"None"}}"#
-        ));
+        );
+        let config = c(&config_json);
+        wiped(config_json);
         let hits = crate::alloc_probe::freed_hex_seed([0xcd; 64], || {
             assert_ne!(unsafe { rchat_connect(config.as_ptr()) }, 0);
         });
@@ -6064,13 +6069,17 @@ pub(crate) mod tests {
             9
         );
 
-        let both = c(&format!(
+        let both_json_seed = "cd".repeat(64);
+        let both_json = format!(
             r#"{{"server_url":"ws://127.0.0.1:9","identity_key_seed":"{}",
             "connection_timeout_secs":1,"reconnect_max_attempts":1,"message_retry_count":0,
             "enable_delivery_confirmation":false,"keepalive_interval_secs":30,
             "tls_fingerprint":"None"}}"#,
-            "cd".repeat(64)
-        ));
+            both_json_seed
+        );
+        let both = c(&both_json);
+        wiped(both_json);
+        wiped(both_json_seed);
         assert_eq!(
             unsafe { rchat_connect_with_seed(both.as_ptr(), seed.as_ptr(), 64) },
             9
@@ -6101,13 +6110,17 @@ pub(crate) mod tests {
             "enable_delivery_confirmation":false,"keepalive_interval_secs":30,
             "tls_fingerprint":"None"}"#,
         );
-        let with_seed = c(&format!(
+        let with_seed_json_seed = "cd".repeat(64);
+        let with_seed_json = format!(
             r#"{{"server_url":"ws://127.0.0.1:9","identity_key_seed":"{}",
             "connection_timeout_secs":1,"reconnect_max_attempts":1,"message_retry_count":0,
             "enable_delivery_confirmation":false,"keepalive_interval_secs":30,
             "tls_fingerprint":"None"}}"#,
-            "cd".repeat(64)
-        ));
+            with_seed_json_seed
+        );
+        let with_seed = c(&with_seed_json);
+        wiped(with_seed_json);
+        wiped(with_seed_json_seed);
         let seed = [0xcdu8; 64];
         let hits = crate::alloc_probe::freed_hex_seed(seed, || {
             assert_eq!(

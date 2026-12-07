@@ -2021,6 +2021,9 @@ fn ob2_no_secrets_in_logs_or_events() {
     for s in [0xA1u8, 0xB2] {
         needles.push(hex::encode(peer(s).id.agreement_secret().to_bytes()));
     }
+    // A renderer printing upper-case hex would slip past a lowercase needle.
+    let upper: Vec<String> = needles.iter().map(|n| n.to_uppercase()).collect();
+    needles.extend(upper);
     // Log lines and status events alike.
     for needle in &needles {
         assert!(!captured.contains(needle.as_str()));
