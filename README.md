@@ -5,25 +5,34 @@
 
 rChat is a self-hosted end-to-end encrypted messenger. Messages are encrypted on your phone and decrypted only by the person you send them to. The relay in between passes on ciphertext it cannot read, and keeps no lasting record of who talks to whom.
 
-This repository contains the relay (`rchat-server`) and the client library (`rchat-core`: cryptography, protocol, transport and the C FFI). The native apps are maintained separately.
+This repository contains the relay (`rchat-server`) and the client library (`rchat-core`: cryptography, protocol, transport and the C FFI that native apps link). The native apps themselves are maintained separately and are not part of this repository.
+
+Since 2.0, rChat speaks **protocol v3** only (a hard cutover from v2).
 
 ## Architecture
 
 - **X3DH v3** key agreement — a post-quantum hybrid of X25519 and ML-KEM-768 (FIPS 203) — where both sides contribute ephemeral keys
+- **Post-quantum message requests**: first-contact requests are encrypted with X25519 and ML-KEM-768 together
+- **Hybrid post-quantum TLS key exchange** (X25519MLKEM768) between apps and the relay; authentication remains classical (Ed25519 for the relay identity and connection proofs), which is enough against record-now-decrypt-later
 - **Double Ratchet** for continuous key rotation and forward secrecy
 - **XChaCha20-Poly1305** authenticated encryption
 - **Ed25519 / X25519** for signatures and key agreement
 - **Signed key bundles and TLS-bound connection proofs**, so the relay cannot swap in keys of its own
 - **Mutual-intent circuits**: a conversation opens only when both sides ask for it
+- **Blinded pairing**: known contacts re-pair with a token that changes every 10 minutes and after every pairing; the relay keeps no record of which two identities a conversation joins once both have been gone about ten minutes
+- **Optional steady-rate sending**: a fixed stream of same-size packets while the app is open, so message timing reveals less; files, voice notes and long texts are sent outside the steady-rate shape
+- **File messages, disappearing messages and background delivery** (local notifications; no third-party notification server)
+- **Relay invites**: one link or QR code carries the relay address and pins its identity
+- **Per-relay decoy website** for anything that is not the relay's WebSocket path, and **TLS 1.3 session tickets** (memory only; every connection still proves itself)
 - **Sealed, padded relay payloads**
 - **Persistent sealed sessions** with guarded recovery, gated by a P-256 device key (hardware-backed where the phone has secure hardware)
 - **A relay that terminates TLS 1.3 itself**, over a single WebSocket connection
 
 ## What the relay sees
 
-Messages are end-to-end encrypted. The relay passes on ciphertext it cannot decrypt.
+Messages and requests are end-to-end encrypted. The relay passes on ciphertext it cannot decrypt and holds no message keys.
 
-It is not blind to metadata. While it is running, the relay can see which accounts are connected, when, and from which IP address, and which two accounts have a conversation open, and, for up to ten minutes, which account is trying to reach which. It does not write this to its logs. It keeps no lasting record of who talks to whom: what it holds in memory to route a conversation is discarded within ten minutes of both people disconnecting; a request waiting for someone who is offline is held in memory until it is delivered, for at most 72 hours, and keeps a keyed pair tag for that time. Messages for someone who is offline are held in memory for up to 72 hours at the default setting, and deleted once delivered.
+It is not blind to metadata. While it is running, the relay can see which accounts are connected, when, and from which IP address. While a conversation is open, its memory links the two members; once both have been gone about ten minutes, nothing it keeps names the pair, and waiting blind requests name no one. An ask to open a circuit names its target in plaintext and is held for up to about ten minutes at a time — this happens at first contact, and again for a lost session, a key rotation or the daily fallback — so even between established contacts the relay can see which account is trying to reach which at that moment. A first-contact request names its target and is held, with a keyed pair tag, until delivered or for at most 72 hours. Messages for someone who is offline are held encrypted in memory for at most 72 hours and deleted once delivered. The relay writes none of this to its logs. Someone watching the relay live can still see two connected accounts pair at the same moment.
 
 The full threat model is at [docs.r-chat.net/security](https://docs.r-chat.net/security/).
 
@@ -96,6 +105,14 @@ Create the relay identity key once, then start the relay:
 rchat-server --config /etc/rchat/server.toml --init-relay-identity
 rchat-server --config /etc/rchat/server.toml
 ```
+
+Then print an invite (as the service user) and share it with the people who will use the relay. `--print-invite` needs the relay's public host name: set `host` under `[server.decoy]`, or list the domain under `[server.acme] domains`. The app scans or opens it, which sets the relay address and pins the relay's identity in one step:
+
+```bash
+rchat-server --config /etc/rchat/server.toml --print-invite
+```
+
+An invite contains the relay's secret WebSocket path: anyone with it can reach your relay, but cannot read messages. Share it only with people you want on the relay.
 
 ## Documentation and downloads
 
