@@ -49,6 +49,11 @@ thread_local! {
 /// True for a run of at least `min` hex digits that is not uniform (see the
 /// module doc). Comparing against the run's first character is enough: any
 /// later difference makes the run non-uniform.
+/// Known edge: `min - 1` copies of one digit followed by a different digit
+/// (e.g. 128 '0's then one 'a') counts as "varied" — the exclusion only
+/// covers the all-same-character fixtures it exists for, and a random seed
+/// hex string is essentially never either shape, so the imprecision is
+/// accepted rather than resetting at the uniform boundary.
 fn has_hex_run(bytes: &[u8], min: usize) -> bool {
     let mut run = 0usize;
     let mut first = 0u8;

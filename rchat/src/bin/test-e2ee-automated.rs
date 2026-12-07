@@ -479,6 +479,11 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
     let mut asked: HashMap<String, ()> = HashMap::new();
     let mut answered: HashMap<String, usize> = HashMap::new();
     let mut established: HashMap<String, ()> = HashMap::new();
+    // Peers whose send failed once: never retried, but still received.
+    let mut send_failed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Seen-text count per peer from the serve pass above; the wait
+    // baseline uses this so it covers exactly what that pass saw.
+    let mut served_texts: HashMap<String, usize> = HashMap::new();
     let mut seen_requests = 0usize;
     let mut sent_ids: Vec<String> = Vec::new();
     let mut capped: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -568,6 +573,13 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
         // 3. Serve every peer: one ask (idempotent re-form after a restart),
         //    note the session when it forms, one canned reply per new text.
         for (ik, card) in peers.iter() {
+            // Snapshot the seen-text count first so the wait baseline below
+            // counts exactly what this pass saw — including for peers the
+            // ask/skip paths never serve. Taking the baseline AFTER serving
+            // would let a text that arrived in between land inside it, and
+            // the wait would never wake for it.
+            let total = me.snapshot(|r| r.texts_from(ik).len());
+            served_texts.insert(ik.clone(), total);
             if !asked.contains_key(ik) {
                 match me.ask(card) {
                     Ok(()) => {
@@ -587,12 +599,17 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
                 established.insert(ik.clone(), ());
                 result("established", ik);
             }
-            let total = me.snapshot(|r| r.texts_from(ik).len());
             let count = answered.entry(ik.clone()).or_insert(0);
             // Per-peer reply cap: past it the peer goes silent (its texts
-            // are still received), everyone else keeps being served.
-            while *count < total && *count < args.accept_any_max_replies {
-                match me.send(card, &format!("msg-{count} from {}", me.name)) {
+            // are still received), everyone else keeps being served. A peer
+            // whose send already failed is skipped for good: count stays at
+            // the replies actually sent, so the result tally is not inflated
+            // and we never retry (and re-log) on each new text.
+            while !send_failed.contains(ik)
+                && *count < total
+                && *count < args.accept_any_max_replies
+            {
+                match me.send(card, &format!("msg-{} from {}", *count + 1, me.name)) {
                     Ok(id) => {
                         *count += 1;
                         sent_ids.push(id);
@@ -603,7 +620,7 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
                         // received), keep serving everyone else.
                         result("send_failed", ik);
                         eprintln!("send failed for {}: {e}", &ik[..8.min(ik.len())]);
-                        *count = total;
+                        send_failed.insert(ik.clone());
                         break;
                     }
                 }
@@ -621,13 +638,11 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
         // New text means past what we have SEEN, not past what we answered:
         // a peer over the reply cap has more texts than answers, and basing
         // the wait on the answer count would make it return at once, so the
-        // loop would spin at 100% CPU until the deadline.
-        let base_texts: HashMap<String, usize> = me.snapshot(|r| {
-            peers
-                .keys()
-                .map(|ik| (ik.clone(), r.texts_from(ik).len()))
-                .collect()
-        });
+        // loop would spin at 100% CPU until the deadline. The baseline is
+        // the serve pass's own snapshot, not a fresh one: re-reading here
+        // would fold a text that arrived during the serve pass into the
+        // baseline, and the wait would never wake for it.
+        let base_texts = served_texts.clone();
         let watch: Vec<String> = peers.keys().cloned().collect();
         if !me.wait(left, |r| {
             r.requests.len() > base_requests
