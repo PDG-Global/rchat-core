@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1.2 (2026-12-08)
+
+Security fixes. Relay operators should update for the JSON and URL parsing fixes; apps keep working with 2.1.1 relays in both directions.
+
+- Dependencies: serde_json 1.0.157 fixes two parsing flaws (RUSTSEC-2026-0649 — deserializing a RawValue from a Map skipped JSON validation; RUSTSEC-2026-0650 — parsing a Value from untrusted input could overflow the stack), and url 2.5.9 fixes a stack overflow in Url::origin() on nested blob: URLs (RUSTSEC-2026-0592). pin-project-lite moves from the yanked 0.2.16 to 0.2.19.
+- curve25519-dalek 4.1.3 stays with an accepted exception for RUSTSEC-2026-0620 (see .cargo/audit.toml): its AVX-512 backend only builds on a nightly compiler, and every build of this project is on stable, so the vulnerable code is never compiled. The upgrade to dalek 5.x is tracked separately.
+- Demo clients: the accept-any client no longer spins at full CPU while waiting for peers, and a peer whose ask or send fails is logged once and skipped instead of retried, so one failing peer can't end the run for everyone else; the iOS companion refuses a `--seed-file` that isn't mode 0600 before reading it.
+- Core tests: the standard connector's TLS 1.3 floor is now pinned by a test, and the freed-memory seed probe matches the exact seed rather than any long hex run.
+
 ## 2.1.1 (2026-11-19)
 
 Security fixes. Relay operators should update; apps keep working with 2.1.0 and 2.1.1 relays in both directions.
