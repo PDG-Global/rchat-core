@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.1.2 (2026-12-08)
+
+Test tooling and demo clients. No protocol or API changes; the relay and core libraries are unchanged.
+
+- Demo clients: the accept-any client no longer spins at full CPU while waiting for peers, and a peer whose ask or send fails is logged once and skipped instead of retried, so one failing peer can't end the run for everyone else.
+- Demo clients: the iOS companion refuses a `--seed-file` that isn't mode 0600 before reading it.
+- Core tests: the standard connector's TLS 1.3 floor is now pinned by a test, and the freed-memory seed probe matches the exact seed rather than any long hex run; test fixtures holding seed-shaped data are wiped.
+
 ## 2.1.1 (2026-11-19)
 
 Security fixes. Relay operators should update; apps keep working with 2.1.0 and 2.1.1 relays in both directions.
