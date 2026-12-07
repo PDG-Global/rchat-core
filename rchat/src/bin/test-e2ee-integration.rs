@@ -5,6 +5,8 @@
 //!   --server-bin target/debug/rchat-server --config /tmp/x/server.toml \
 //!   --server ws://127.0.0.1:18443/ --origin ws://127.0.0.1:18443 --scenario all
 
+#[path = "support/demo.rs"]
+pub mod demo;
 #[path = "support/harness.rs"]
 pub mod harness;
 
@@ -170,6 +172,7 @@ fn main() -> ExitCode {
     run("E7", &e7_blind_repair_delivers_once);
     run("E8", &e8_background_drain);
     run("E9", &e9_ffi_background_drain);
+    run("E10", &e10_demo_contact);
     if failed == 0 {
         ExitCode::SUCCESS
     } else {
@@ -523,6 +526,119 @@ fn e4_requests(args: &Args, _relay: &mut Relay) -> Result<(), String> {
         !c.client.has_session(b.card.ik.clone()),
         "blocked carol got a circuit",
     )
+}
+
+/// E10: the demo contact accepts a stranger who pinned its code,
+/// welcomes them and echoes their message ("test-ios-companion --demo").
+fn e10_demo_contact(args: &Args, _relay: &mut Relay) -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let state = Path::new(&args.config)
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(format!("e10-state-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state);
+    let demo_seed = seed("rChat Demo");
+    let mk_demo = || {
+        Peer::new(
+            "rChat Demo",
+            &args.server,
+            Some(&args.origin),
+            &demo_seed,
+            Some(state.clone()),
+            None,
+        )
+        .map(Peer::without_sent_log)
+    };
+    let demo_peer = mk_demo()?;
+    let guest = peer(args, "reviewer")?;
+    let stop = AtomicBool::new(false);
+    let result = std::thread::scope(|s| {
+        let runner = s.spawn(|| demo::run(&demo_peer, &stop, None));
+        let result = (|| {
+            demo_peer.start(T)?;
+            // The reviewer adds the demo's code and says hello (its intro).
+            guest.pin(&demo_peer.card)?;
+            guest.start(T)?;
+            guest.ask(&demo_peer.card)?;
+            guest
+                .client
+                .set_intro(demo_peer.card.ik.clone(), "hello demo".to_string())
+                .map_err(|e| e.to_string())?;
+            check(
+                guest.wait(T, |r| {
+                    let t = r.texts_from(&demo_peer.card.ik);
+                    t.iter().any(|x| x == demo::WELCOME)
+                        && t.iter().any(|x| x == "You said: hello demo")
+                }),
+                "no welcome and echo for the intro",
+            )?;
+            // A normal message afterwards: echoed, welcomed only once, read.
+            let id = loop_send(&guest, &demo_peer.card, "second message")?;
+            check(
+                guest.wait(T, |r| {
+                    r.texts_from(&demo_peer.card.ik)
+                        .iter()
+                        .any(|x| x == "You said: second message")
+                }),
+                "no echo for the second message",
+            )?;
+            check(
+                guest.wait(T, |r| r.has_receipt(&id, 2)),
+                "demo never marked the message read",
+            )?;
+            check(
+                guest.snapshot(|r| {
+                    r.texts_from(&demo_peer.card.ik)
+                        .iter()
+                        .filter(|x| *x == demo::WELCOME)
+                        .count()
+                }) == 1,
+                "welcome was not sent exactly once",
+            )
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = runner.join();
+        result
+    });
+    result?;
+    // The visitor's session is on disk; the demo's startup wipe drops it,
+    // so a restart on the same state dir has nobody pinned and no record.
+    let ik = guest.card.ik.clone();
+    check(
+        harness::wipe_peer_records(&state)? > 0,
+        "no session record on disk to wipe",
+    )?;
+    let fresh = mk_demo()?;
+    check(
+        fresh.client.peer_key_state(ik.clone()) == 0 && harness::wipe_peer_records(&state)? == 0,
+        "a visitor survived the demo's startup wipe",
+    )?;
+    drop(fresh);
+    let _ = std::fs::remove_dir_all(&state);
+    // Eviction: an idle person is unpinned and their session closed.
+    check(
+        demo_peer.client.peer_key_state(ik.clone()) == 1,
+        "the guest was not pinned before eviction",
+    )?;
+    demo::forget_person(&demo_peer, &ik);
+    check(
+        demo_peer.client.peer_key_state(ik.clone()) == 0
+            && !demo_peer.client.has_session(ik.clone()),
+        "an evicted person is still pinned or has a session",
+    )
+}
+
+/// Send, retrying until the session is up.
+fn loop_send(from: &Peer, to: &harness::Card, text: &str) -> Result<String, String> {
+    let mut last = String::new();
+    for _ in 0..80 {
+        match from.send(to, text) {
+            Ok(id) => return Ok(id),
+            Err(e) => last = e,
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Err(format!("send never succeeded: {last}"))
 }
 
 /// E6: block stops flooding — the circuit goes, sends fail, knocks are dropped.

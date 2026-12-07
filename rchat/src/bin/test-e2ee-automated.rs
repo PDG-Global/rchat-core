@@ -12,8 +12,9 @@
 #[path = "support/harness.rs"]
 pub mod harness;
 
-use clap::{Parser, ValueEnum};
+use clap::{ArgGroup, Parser, ValueEnum};
 use harness::{result, Card, Peer, Recorded};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -26,6 +27,11 @@ enum Mode {
     Request,
     /// Recipient of a request: wait for it, accept it, then talk.
     Accept,
+    /// Recipient of ANY peer's request (no --peer-card needed): wait for the
+    /// first knock, pin its keys, accept, then reply once to every text the
+    /// peer sends until `--timeout-secs`. The demo/review contact. After a
+    /// restart it picks up an already-accepted peer from their queued texts.
+    AcceptAny,
     /// Block every card; expect nothing at all from them.
     Block,
     /// After the circuit forms, wait for the peer to go offline, then send.
@@ -38,11 +44,19 @@ enum Mode {
 
 #[derive(Parser, Debug)]
 #[command(name = "test-e2ee-automated", about = "Protocol v2 scenario client")]
+#[command(group = ArgGroup::new("iseed").args(["identity_seed", "identity_seed_file"]).required(true).multiple(false))]
+#[command(group = ArgGroup::new("dkseed").args(["device_key_seed", "device_key_seed_file"]).multiple(false))]
 struct Args {
     #[arg(long)]
     name: String,
+    /// Identity seed. NOTE: this is a credential (it regenerates the
+    /// identity's private keys) — prefer --identity-seed-file so it never
+    /// appears on argv (ps shows argv to every same-UID process).
     #[arg(long)]
-    identity_seed: String,
+    identity_seed: Option<String>,
+    /// Read the identity seed from this file instead. Must be 0600.
+    #[arg(long)]
+    identity_seed_file: Option<PathBuf>,
     #[arg(long, default_value = "ws://127.0.0.1:18443")]
     server: String,
     /// `dev_origin` of a --no-tls relay (default: derived from --server).
@@ -60,8 +74,12 @@ struct Args {
     #[arg(long)]
     state_dir: Option<PathBuf>,
     /// Sign session notices with a software P-256 device key from this seed.
+    /// Same credential caveat as --identity-seed: prefer the file form.
     #[arg(long)]
     device_key_seed: Option<String>,
+    /// Read the device-key seed from this file instead. Must be 0600.
+    #[arg(long)]
+    device_key_seed_file: Option<PathBuf>,
     /// Script mode: steps separated by ';' (see `script`).
     #[arg(long, default_value = "")]
     steps: String,
@@ -88,6 +106,19 @@ struct Args {
     /// many seconds instead of the message's `expire_secs`.
     #[arg(long)]
     timer_override_secs: Option<f64>,
+    /// Accept-any: stop accepting new peers past this many. An open relay's
+    /// bound: scripted fresh-identity knocks would otherwise grow
+    /// the serve set and accepted-peers.jsonl without limit; the cap
+    /// converts that into at most this many served strangers, later knocks
+    /// refused and logged. Flag exists so the test can prove the refusal.
+    #[arg(long, default_value_t = 50)]
+    accept_any_max_peers: usize,
+    /// Accept-any: stop replying to one peer after this many replies;
+    /// converts reply-flooding into silence for that peer only, everyone
+    /// else keeps being served. Per run: the counter resets on each
+    /// re-arm, acceptable on a box that lives for days.
+    #[arg(long, default_value_t = 200)]
+    accept_any_max_replies: usize,
 }
 
 /// Wait before disconnecting so our last delivered receipts leave: the
@@ -95,6 +126,68 @@ struct Args {
 /// wait past the longest delay. A shorter wait (request/accept used 2 s)
 /// dropped them whenever our delay beat the peer's by more than that.
 const RECEIPT_DRAIN: Duration = Duration::from_millis(3_750);
+
+/// Read a seed from a file, refusing anything group/world-readable: seeds
+/// regenerate private keys, so they are credentials and the file must be
+/// 0600; a check that can't fail isn't one.
+fn read_seed_file(path: &std::path::Path, what: &str) -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = std::fs::metadata(path)
+            .map_err(|e| format!("{what}: {}: {e}", path.display()))?
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{what}: {} is not 0600 — seeds are credentials; chmod 600 first",
+                path.display()
+            ));
+        }
+    }
+    let s = std::fs::read_to_string(path)
+        .map_err(|e| format!("{what}: {}: {e}", path.display()))?
+        .trim()
+        .to_string();
+    if s.is_empty() {
+        return Err(format!("{what}: {} is empty", path.display()));
+    }
+    Ok(s)
+}
+
+/// Every card the demo contact accepted in earlier runs, one JSON card per
+/// line (the peer's PUBLIC keys — no credentials). Re-pinned before connect
+/// so the core's restore keeps their session records: the pin book belongs
+/// to the app, and a record whose peer is not pinned at restore is deleted.
+const ACCEPTED_LOG: &str = "accepted-peers.jsonl";
+
+fn load_accepted(dir: &std::path::Path) -> Result<Vec<Card>, String> {
+    let path = dir.join(ACCEPTED_LOG);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let c = Card::parse(line).map_err(|e| format!("{}: {e}", path.display()))?;
+        if seen.insert(c.ik.clone()) {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+fn save_accepted(dir: &std::path::Path, card: &Card) -> Result<(), String> {
+    use std::io::Write as _;
+    let path = dir.join(ACCEPTED_LOG);
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    writeln!(f, "{}", card.to_json()).map_err(|e| format!("{}: {e}", path.display()))
+}
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -117,13 +210,24 @@ fn run(args: &Args) -> Result<bool, String> {
         Some(_) => return Err("--timer-override-secs must be positive".into()),
         None => None,
     };
+    let identity_seed = match (&args.identity_seed, &args.identity_seed_file) {
+        (Some(seed), None) => seed.clone(),
+        (None, Some(path)) => read_seed_file(path, "--identity-seed-file")?,
+        _ => unreachable!("clap iseed group"),
+    };
+    let device_key_seed = match (&args.device_key_seed, &args.device_key_seed_file) {
+        (Some(seed), None) => Some(seed.clone()),
+        (None, Some(path)) => Some(read_seed_file(path, "--device-key-seed-file")?),
+        (None, None) => None,
+        _ => unreachable!("clap dkseed group"),
+    };
     let me = Peer::with_timer_override(
         &args.name,
         &args.server,
         args.origin.as_deref(),
-        &args.identity_seed,
+        &identity_seed,
         args.state_dir.clone(),
-        args.device_key_seed.clone(),
+        device_key_seed,
         timer_override,
     )?;
     if args.print_card {
@@ -145,6 +249,17 @@ fn run(args: &Args) -> Result<bool, String> {
     match args.mode {
         Mode::Chat => cards.iter().try_for_each(|c| me.pin(c))?,
         Mode::Request | Mode::OfflineSend => me.pin(first(&cards)?)?,
+        Mode::AcceptAny => {
+            // The app owns the pin book, and a record of a peer not pinned
+            // at restore is deleted — so the demo contact re-pins everyone
+            // it accepted in earlier runs before connecting, as the app
+            // re-pins its contacts at launch. Public keys only.
+            if let Some(dir) = &args.state_dir {
+                for c in load_accepted(dir)? {
+                    me.pin(&c)?;
+                }
+            }
+        }
         _ => {}
     }
     if args.mode == Mode::Block {
@@ -163,6 +278,7 @@ fn run(args: &Args) -> Result<bool, String> {
         Mode::Chat => chat(&me, &cards, args, timeout),
         Mode::Request => request(&me, &cards, args, timeout),
         Mode::Accept => accept(&me, &cards, args, timeout),
+        Mode::AcceptAny => accept_any(&me, args, timeout),
         Mode::Block => block(&me, &cards, timeout),
         Mode::OfflineSend => offline_send(&me, &cards, args, timeout),
         Mode::ExpectNone => expect_none(&me, timeout),
@@ -336,6 +452,171 @@ fn accept(me: &Peer, cards: &[Card], args: &Args, timeout: Duration) -> Result<b
     std::thread::sleep(RECEIPT_DRAIN);
     let _ = me.client.disconnect();
     Ok(got && duplicate == 0 && receipts_ok)
+}
+
+/// Accept-any (the demo/review contact): serve EVERY peer that knocks,
+/// cards unknown up front — the reviewer's first identity, their identity
+/// after they test Reset Identity, a second review device, all of them.
+/// Each new knock is pinned from its keys (ML-KEM included, R11), its intro
+/// marked seen and asked back; after that every incoming text gets one
+/// canned reply, until `--timeout-secs`. Accepted cards (public keys only)
+/// are appended to `accepted-peers.jsonl` in the state dir and re-pinned
+/// before the next run's connect, so a restart keeps their session records
+/// and re-pairs with them; a peer whose texts are waiting is adopted
+/// without a new knock. The caller's wrapper restarts this in a loop.
+/// `--send`/`--expect` do not apply here.
+fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut peers: HashMap<String, Card> = HashMap::new();
+    // Re-adopt everyone accepted in earlier runs: they were re-pinned
+    // before connect (`run`), their records survived the restart, and the
+    // core re-pairs with them; we re-ask and reply as for a fresh peer.
+    if let Some(dir) = &args.state_dir {
+        for c in load_accepted(dir)? {
+            peers.insert(c.ik.clone(), c);
+        }
+    }
+    let mut asked: HashMap<String, ()> = HashMap::new();
+    let mut answered: HashMap<String, usize> = HashMap::new();
+    let mut established: HashMap<String, ()> = HashMap::new();
+    let mut seen_requests = 0usize;
+    let mut sent_ids: Vec<String> = Vec::new();
+    let mut capped: std::collections::HashSet<String> = std::collections::HashSet::new();
+    loop {
+        // 1. New knocks: pin from the request, mark the intro seen.
+        let reqs = me.snapshot(|r| r.requests.clone());
+        for req in reqs.iter().skip(seen_requests) {
+            if peers.contains_key(&req.identity_hex) {
+                continue;
+            }
+            // Open-relay bound: past the cap a new knock is refused — not
+            // pinned, not answered — and logged. The cap bounds NEW
+            // strangers; peers accepted in earlier runs stay served.
+            if peers.len() >= args.accept_any_max_peers {
+                result("refused_over_peer_cap", &req.identity_hex);
+                continue;
+            }
+            result("intro_received", usize::from(!req.intro_text.is_empty()));
+            me.client
+                .pin_peer_key(
+                    req.identity_hex.clone(),
+                    req.agreement_hex.clone(),
+                    Some(req.kem_hex.clone()),
+                )
+                .map_err(|e| e.to_string())?;
+            if !req.intro_message_id_hex.is_empty() {
+                me.client
+                    .mark_message_seen(req.identity_hex.clone(), req.intro_message_id_hex.clone())
+                    .map_err(|e| e.to_string())?;
+            }
+            result("accepted", &req.identity_hex);
+            // Card.kem is base64 (me.pin decodes it); the request carries
+            // the same key as hex — convert so the persisted card
+            // round-trips through the next run's re-pin.
+            let kem_b64 = hex::decode(&req.kem_hex)
+                .ok()
+                .map(|raw| {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD.encode(raw)
+                })
+                .ok_or_else(|| {
+                    format!("accepted knock: bad kem hex for {}", &req.identity_hex[..8])
+                })?;
+            let card = Card {
+                name: format!("peer-{}", &req.identity_hex[..8]),
+                ik: req.identity_hex.clone(),
+                ak: req.agreement_hex.clone(),
+                dk: None,
+                kem: Some(kem_b64),
+                bs: None,
+            };
+            // Keep the card so the next run re-pins this peer before
+            // connect; without the pin the restore deletes their record.
+            if let Some(dir) = &args.state_dir {
+                save_accepted(dir, &card)?;
+            }
+            peers.insert(req.identity_hex.clone(), card);
+        }
+        seen_requests = reqs.len();
+        // 2. Restart resume: texts waiting from senders we accepted in an
+        // earlier run adopt that peer without a new knock.
+        let senders = me.snapshot(|r| {
+            r.messages
+                .iter()
+                .filter(|m| m.is_text)
+                .map(|m| m.sender_identity.clone())
+                .collect::<Vec<_>>()
+        });
+        for ik in senders {
+            // `r.messages` holds only received messages (the
+            // on_message_received callback), never our own sends.
+            if !peers.contains_key(&ik) {
+                result("resumed", &ik);
+                peers.insert(
+                    ik.clone(),
+                    Card {
+                        name: format!("peer-{}", &ik[..8]),
+                        ik: ik.clone(),
+                        ak: String::new(),
+                        dk: None,
+                        kem: None,
+                        bs: None,
+                    },
+                );
+            }
+        }
+        // 3. Serve every peer: one ask (idempotent re-form after a restart),
+        //    note the session when it forms, one canned reply per new text.
+        for (ik, card) in peers.iter() {
+            if !asked.contains_key(ik) {
+                me.ask(card)?;
+                asked.insert(ik.clone(), ());
+            }
+            if !established.contains_key(ik) && me.client.has_session(ik.clone()) {
+                established.insert(ik.clone(), ());
+                result("established", ik);
+            }
+            let total = me.snapshot(|r| r.texts_from(ik).len());
+            let count = answered.entry(ik.clone()).or_insert(0);
+            // Per-peer reply cap: past it the peer goes silent (its texts
+            // are still received), everyone else keeps being served.
+            while *count < total && *count < args.accept_any_max_replies {
+                *count += 1;
+                sent_ids.push(me.send(card, &format!("msg-{count} from {}", me.name))?);
+            }
+            if total > args.accept_any_max_replies && capped.insert(ik.clone()) {
+                result("reply_cap_reached", ik);
+            }
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        // 4. Wait for anything new: a knock, or a text from any served peer.
+        let base_requests = seen_requests;
+        let base_texts: HashMap<String, usize> = answered.clone();
+        let watch: Vec<String> = peers.keys().cloned().collect();
+        if !me.wait(left, |r| {
+            r.requests.len() > base_requests
+                || watch
+                    .iter()
+                    .any(|ik| r.texts_from(ik).len() > *base_texts.get(ik).unwrap_or(&0))
+                || r.messages
+                    .iter()
+                    .any(|m| m.is_text && !peers.contains_key(&m.sender_identity))
+        }) {
+            break;
+        }
+    }
+    result("peers", peers.len());
+    result("answered", answered.values().sum::<usize>());
+    result(
+        "receipts_delivered",
+        me.snapshot(|r| sent_ids.iter().filter(|id| r.has_receipt(id, 1)).count()),
+    );
+    std::thread::sleep(RECEIPT_DRAIN);
+    let _ = me.client.disconnect();
+    Ok(!established.is_empty())
 }
 
 fn block(me: &Peer, cards: &[Card], timeout: Duration) -> Result<bool, String> {

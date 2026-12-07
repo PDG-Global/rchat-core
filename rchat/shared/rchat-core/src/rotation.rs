@@ -6,6 +6,8 @@ use crate::crypto::IdentityKeyPair;
 use crate::keyauth::is_low_order_x25519;
 use ed25519_dalek::{Signature, VerifyingKey};
 
+/// "v1" by design, for life: every link ever signed under this domain must
+/// keep verifying, so the domain never moves with the protocol version.
 pub const ROTATE_DOMAIN: &[u8; 16] = b"rchat/rotate/v1\0";
 pub const LINK_LEN: usize = 196;
 pub const MAX_CHAIN: usize = 3;

@@ -5,7 +5,19 @@
 //! 2. Run with `--peer-card '<the app's card JSON>'`: the companion pins the
 //!    app, asks for a circuit, and replies "pong: <text>" to every message,
 //!    marking each one read.
+//! 3. `--demo` (demo contact): named "rChat Demo" (`--name`), no
+//!    `--peer-card`. Accepts every message request, welcomes each person
+//!    once, answers each text with "You said: <text>" (cut at 500
+//!    characters) and each file with "Got your <kind>, thanks.", marks
+//!    messages read, and answers calls (test tone, video echoed, at most 120 s). Runs until stopped
+//!    (`--duration-secs 0`), retries a relay that is down, keeps only
+//!    bounded state, and logs counts only (no content, no identities).
+//!    Use `--state-dir` and `--seed-file` (the identity comes from the seed,
+//!    so keep it secret and stable): the contact code is then the same every
+//!    run, and `--print-card` prints it.
 
+#[path = "support/demo.rs"]
+pub mod demo;
 #[path = "support/harness.rs"]
 pub mod harness;
 
@@ -14,6 +26,7 @@ use harness::{Card, Peer};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 #[derive(Parser, Debug)]
@@ -33,6 +46,16 @@ struct Args {
     peer_card: Option<String>,
     #[arg(long)]
     print_card: bool,
+    /// Always-on demo contact (see the top of this file).
+    #[arg(long)]
+    demo: bool,
+    /// Contact name (default "Companion", "rChat Demo" with --demo).
+    #[arg(long)]
+    name: Option<String>,
+    /// Read the identity seed from this file (trimmed); overrides --seed.
+    #[arg(long)]
+    seed_file: Option<PathBuf>,
+    /// 0 runs forever with --demo.
     #[arg(long, default_value_t = 600)]
     duration_secs: u64,
     /// Wait this long after a message arrives before answering it (the
@@ -76,17 +99,40 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &Args) -> Result<(), String> {
-    let me = Peer::new(
-        "Companion",
+    let seed = match &args.seed_file {
+        Some(f) => std::fs::read_to_string(f)
+            .map_err(|e| format!("--seed-file: {e}"))?
+            .trim()
+            .to_string(),
+        None => args.seed.clone(),
+    };
+    if args.demo && (seed.is_empty() || seed == "ios-companion") {
+        return Err("--demo needs its own secret --seed-file (or --seed)".into());
+    }
+    // A demo run starts with nobody accepted: sessions of earlier runs'
+    // visitors are dropped, so they cannot pile up across restarts.
+    if args.demo && !args.print_card {
+        if let Some(dir) = &args.state_dir {
+            let n = harness::wipe_peer_records(dir)?;
+            println!("demo: dropped {n} old session(s) at startup");
+        }
+    }
+    let default_name = if args.demo { "rChat Demo" } else { "Companion" };
+    let mut me = Peer::new(
+        args.name.as_deref().unwrap_or(default_name),
         &args.server,
         args.origin.as_deref(),
-        &args.seed,
+        &seed,
         args.state_dir.clone(),
         None,
     )?;
     if args.print_card {
         println!("{}", me.card.to_json());
         return Ok(());
+    }
+    if args.demo {
+        me = me.without_sent_log();
+        return run_demo(args, &me);
     }
     let app = Card::parse(args.peer_card.as_deref().ok_or("--peer-card is required")?)?;
     // E15: pin before start, as the app does.
@@ -100,6 +146,8 @@ fn run(args: &Args) -> Result<(), String> {
         tone_hz: args.tone_hz,
         expect_hz: args.expect_hz,
         video_file: args.video_mode_file.clone(),
+        video_default: "ignore".into(),
+        max_call: None,
     };
     let app_ik = app.ik.clone();
     let video_client = client.clone();
@@ -152,6 +200,23 @@ fn run(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// The demo contact: calls are answered with a test tone and video echoed
+/// back (at most `DEMO_CALL_MAX_SECS`); everything else is `demo::run`.
+fn run_demo(args: &Args, me: &Peer) -> Result<(), String> {
+    let stop = AtomicBool::new(false);
+    demo::start_with_retry(me, &stop);
+    let mode = demo_call_mode(args.tone_hz, args.expect_hz);
+    let client = me.client.clone();
+    let video_client = client.clone();
+    std::thread::spawn(move || call_loop(&client, &mode, ""));
+    std::thread::spawn(move || video_loop(&video_client));
+    println!("Demo contact card: {}", me.card.to_json());
+    let duration = (args.duration_secs > 0).then(|| Duration::from_secs(args.duration_secs));
+    demo::run(me, &stop, duration);
+    let _ = me.client.disconnect();
+    Ok(())
+}
+
 /// What the call loop does: `default` unless `file` exists, then its
 /// trimmed content (`answer`, `decline`, `busy`, `ignore` or `call`).
 struct CallMode {
@@ -160,6 +225,30 @@ struct CallMode {
     tone_hz: f64,
     expect_hz: f64,
     video_file: Option<PathBuf>,
+    /// Without a video file: the video behaviour.
+    video_default: String,
+    /// An answered call ends after this (the demo contact's calls never run forever).
+    max_call: Option<Duration>,
+}
+
+/// The demo contact's longest call.
+const DEMO_CALL_MAX_SECS: u64 = 120;
+
+/// The demo contact answers every call with a test tone and echoes video back.
+fn demo_call_mode(tone_hz: f64, expect_hz: f64) -> CallMode {
+    CallMode {
+        default: "answer".into(),
+        file: None,
+        tone_hz,
+        expect_hz,
+        video_file: None,
+        video_default: "echo".into(),
+        max_call: Some(Duration::from_secs(DEMO_CALL_MAX_SECS)),
+    }
+}
+
+fn call_over(started: Instant, now: Instant, max: Option<Duration>) -> bool {
+    max.is_some_and(|m| now.saturating_duration_since(started) >= m)
 }
 
 impl CallMode {
@@ -176,7 +265,22 @@ impl CallMode {
             .as_ref()
             .and_then(|f| std::fs::read_to_string(f).ok())
             .map(|s| s.trim().to_string())
-            .unwrap_or_else(|| "ignore".into())
+            .unwrap_or_else(|| self.video_default.clone())
+    }
+}
+
+/// The call the loop tracks (and caps) after `event`: only that call's own
+/// end clears it, and a glare replacement moves it to the new id.
+fn tracked_after(tracked: Option<String>, event: &serde_json::Value) -> Option<String> {
+    let id = event["call_id"].as_str().unwrap_or_default();
+    match event["type"].as_str().unwrap_or_default() {
+        "ended" if tracked.as_deref() == Some(id) => None,
+        "connecting"
+            if tracked.is_some() && event["replaced_call_id"].as_str() == tracked.as_deref() =>
+        {
+            Some(id.to_string())
+        }
+        _ => tracked,
     }
 }
 
@@ -187,6 +291,7 @@ fn call_loop(client: &rchat_core::RChatClient, mode: &CallMode, app_ik: &str) {
     let mut last_mode = String::new();
     let mut last_video = String::new();
     let mut in_call: Option<String> = None;
+    let mut call_started = Instant::now();
     let mut heard = Vec::new();
     let mut reported = false;
     let mut frame = 0usize;
@@ -219,6 +324,7 @@ fn call_loop(client: &rchat_core::RChatClient, mode: &CallMode, app_ik: &str) {
                     match now_mode.as_str() {
                         "answer" => match client.call_answer(id.clone()) {
                             Ok(()) => {
+                                call_started = Instant::now();
                                 if v["video"].as_bool().unwrap_or(false) && video_mode == "echo" {
                                     let _ = client.call_video_set_camera(true);
                                 }
@@ -258,11 +364,19 @@ fn call_loop(client: &rchat_core::RChatClient, mode: &CallMode, app_ik: &str) {
                         v["result"].as_str().unwrap_or_default(),
                         v["duration_secs"]
                     );
-                    in_call = None;
-                    heard.clear();
-                    reported = false;
+                    if in_call.as_deref() == Some(id.as_str()) {
+                        heard.clear();
+                        reported = false;
+                    }
                 }
                 _ => {}
+            }
+            in_call = tracked_after(in_call, &v);
+        }
+        if let Some(id) = in_call.as_ref() {
+            if call_over(call_started, Instant::now(), mode.max_call) {
+                let _ = client.call_end(id.clone());
+                call_started = Instant::now();
             }
         }
         if in_call.is_some() {
@@ -316,6 +430,54 @@ fn video_loop(client: &rchat_core::RChatClient) {
             }
         }
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(test)]
+mod demo_call_tests {
+    use super::*;
+
+    #[test]
+    fn demo_mode_forces_calls_answer_and_video_echo() {
+        let m = demo_call_mode(440.0, 880.0);
+        assert_eq!(m.current(), "answer");
+        assert_eq!(m.video(), "echo");
+        assert_eq!(m.max_call, Some(Duration::from_secs(DEMO_CALL_MAX_SECS)));
+    }
+
+    #[test]
+    fn only_the_tracked_calls_end_clears_it_and_glare_moves_it() {
+        let ended = |id: &str| serde_json::json!({"type": "ended", "call_id": id});
+        let a = Some("aa".to_string());
+        assert_eq!(
+            tracked_after(a.clone(), &ended("bb")),
+            a,
+            "another call's end keeps the cap on ours"
+        );
+        assert_eq!(tracked_after(a.clone(), &ended("aa")), None);
+        let glare =
+            serde_json::json!({"type": "connecting", "call_id": "cc", "replaced_call_id": "aa"});
+        assert_eq!(tracked_after(a.clone(), &glare), Some("cc".to_string()));
+        let other =
+            serde_json::json!({"type": "connecting", "call_id": "cc", "replaced_call_id": "dd"});
+        assert_eq!(tracked_after(a.clone(), &other), a);
+    }
+
+    #[test]
+    fn demo_mode_answered_call_ends_after_max_duration() {
+        let t0 = Instant::now();
+        let cap = Some(Duration::from_secs(DEMO_CALL_MAX_SECS));
+        assert!(!call_over(
+            t0,
+            t0 + Duration::from_secs(DEMO_CALL_MAX_SECS - 1),
+            cap
+        ));
+        assert!(call_over(
+            t0,
+            t0 + Duration::from_secs(DEMO_CALL_MAX_SECS),
+            cap
+        ));
+        assert!(!call_over(t0, t0 + Duration::from_secs(100_000), None));
     }
 }
 
