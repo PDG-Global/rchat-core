@@ -2,10 +2,13 @@
 
 ## Supported Versions
 
-| Version | Supported |
-| ------- | --------- |
-| 2.1.x   | Yes       |
-| < 2.1   | No        |
+Security fixes go into the latest release of each part of rChat:
+
+| Component | Supported | Not supported |
+| --------- | --------- | ------------- |
+| Relay (`rchat-server`) and `rchat-core` | 2.1.x | < 2.1 |
+| iOS app | 2.0.x | < 2.0 |
+| Android app | 2.3.x | < 2.3 |
 
 ## Reporting a Vulnerability
 
