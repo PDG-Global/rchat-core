@@ -1,6 +1,12 @@
-//! Test-only allocator probe (N-3): while armed on the current thread,
-//! every buffer freed is scanned for a run of 128 ASCII hex digits (a seed
-//! in hex), so a test can prove no seed copy is freed unwiped.
+//! Test-only allocator probes (N-3): while armed on the current thread,
+//! every buffer freed is scanned for a secret's bytes, so a test can prove
+//! no copy of it is freed unwiped. Two shapes: `freed_hex_seed` looks for
+//! one exact seed's 128-character hex form, `freed_hex_seeds` for any run
+//! of 128 hex digits except a uniform one (a run of a single repeated
+//! character: synthetic fixtures like `"00".repeat(64)` are dropped unwiped
+//! by other tests and heap memory is reused across tests, so a uniform run
+//! can be a stale fixture's, never a real seed's — a random seed is never
+//! uniform).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -32,18 +38,31 @@ struct Probe;
 thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
     static HITS: Cell<usize> = const { Cell::new(0) };
-    static NEEDLE: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
+    /// The thread-local needle and its length (32 for a binary secret,
+    /// 128 for a seed's hex form).
+    static NEEDLE: Cell<Option<([u8; 128], usize)>> = const { Cell::new(None) };
     static NEEDLE_HITS: Cell<usize> = const { Cell::new(0) };
     static COUNTING: Cell<bool> = const { Cell::new(false) };
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
 }
 
+/// True for a run of at least `min` hex digits that is not uniform (see the
+/// module doc). Comparing against the run's first character is enough: any
+/// later difference makes the run non-uniform.
 fn has_hex_run(bytes: &[u8], min: usize) -> bool {
-    let mut run = 0;
+    let mut run = 0usize;
+    let mut first = 0u8;
+    let mut varied = false;
     for b in bytes {
         if b.is_ascii_hexdigit() {
+            if run == 0 {
+                first = *b;
+                varied = false;
+            } else if *b != first {
+                varied = true;
+            }
             run += 1;
-            if run >= min {
+            if run >= min && varied {
                 return true;
             }
         } else {
@@ -69,8 +88,8 @@ unsafe impl GlobalAlloc for Probe {
             if has_hex_run(bytes, 128) {
                 let _ = HITS.try_with(|h| h.set(h.get() + 1));
             }
-            if let Some(needle) = NEEDLE.try_with(Cell::get).ok().flatten() {
-                if bytes.windows(needle.len()).any(|w| w == needle) {
+            if let Some((needle, len)) = NEEDLE.try_with(Cell::get).ok().flatten() {
+                if bytes.windows(len).any(|w| w == &needle[..len]) {
                     let _ = NEEDLE_HITS.try_with(|h| h.set(h.get() + 1));
                 }
             }
@@ -89,7 +108,11 @@ unsafe impl GlobalAlloc for Probe {
 #[global_allocator]
 static PROBE: Probe = Probe;
 
-/// Run `f` and count the buffers freed on this thread holding a hex seed.
+/// Run `f` and count the buffers freed on this thread holding a non-uniform
+/// run of 128 hex digits (a random seed's hex form; uniform runs are
+/// ignored, see the module doc). For a test whose seed is known (a fixture
+/// like `[0xcd; 64]`), prefer the exact `freed_hex_seed`: it cannot be
+/// tripped by some other fixture's hex run surviving in reused heap memory.
 pub(crate) fn freed_hex_seeds<F: FnOnce()>(f: F) -> usize {
     HITS.with(|h| h.set(0));
     ARMED.with(|a| a.set(true));
@@ -98,17 +121,39 @@ pub(crate) fn freed_hex_seeds<F: FnOnce()>(f: F) -> usize {
     HITS.with(Cell::get)
 }
 
-/// Run `f` and count the buffers freed on this thread that still contain
-/// `needle` (32 bytes of a binary secret), so a test can prove a heap secret
-/// is wiped before it is freed.
-pub(crate) fn freed_containing<F: FnOnce()>(needle: [u8; 32], f: F) -> usize {
+/// The thread-local-needle probes' shared arming.
+fn run_with_needle<F: FnOnce()>(needle: [u8; 128], len: usize, f: F) -> usize {
     NEEDLE_HITS.with(|h| h.set(0));
-    NEEDLE.with(|n| n.set(Some(needle)));
+    NEEDLE.with(|n| n.set(Some((needle, len))));
     ARMED.with(|a| a.set(true));
     f();
     ARMED.with(|a| a.set(false));
     NEEDLE.with(|n| n.set(None));
     NEEDLE_HITS.with(Cell::get)
+}
+
+/// Run `f` and count the buffers freed on this thread still holding
+/// `seed`'s 128-character lowercase hex form, so a test can prove no hex
+/// copy of a known seed is freed unwiped. Exact match, so another fixture's
+/// hex run cannot trip it; the test's own copies of the seed must still be
+/// wiped before they are freed, because heap memory is reused across tests.
+pub(crate) fn freed_hex_seed<F: FnOnce()>(seed: [u8; 64], f: F) -> usize {
+    let mut hex = [0u8; 128];
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    for (i, b) in seed.iter().enumerate() {
+        hex[i * 2] = DIGITS[usize::from(b >> 4)];
+        hex[i * 2 + 1] = DIGITS[usize::from(b & 0x0f)];
+    }
+    run_with_needle(hex, 128, f)
+}
+
+/// Run `f` and count the buffers freed on this thread that still contain
+/// `needle` (32 bytes of a binary secret), so a test can prove a heap secret
+/// is wiped before it is freed.
+pub(crate) fn freed_containing<F: FnOnce()>(needle: [u8; 32], f: F) -> usize {
+    let mut full = [0u8; 128];
+    full[..32].copy_from_slice(&needle);
+    run_with_needle(full, 32, f)
 }
 
 /// Run `f` and return the total bytes it allocated on this thread (every

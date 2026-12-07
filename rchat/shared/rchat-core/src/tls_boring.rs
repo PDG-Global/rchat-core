@@ -431,6 +431,30 @@ async fn connect_standard(
     host: &str,
     sni_hostname: Option<&str>,
 ) -> std::io::Result<BoringTlsStream> {
+    // SNI hostname
+    let sni = sni_hostname.unwrap_or(host);
+    let connector = build_standard_connector(sni)?;
+    let config = connector.configure().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("Failed to configure SSL: {}", e),
+        )
+    })?;
+
+    let stream = tokio_boring::connect(config, sni, tcp).await.map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("TLS handshake failed: {}", e),
+        )
+    })?;
+
+    Ok(BoringTlsStream::new(stream))
+}
+
+/// The connector `connect_standard` connects with, split out so the tests
+/// can pin its TLS 1.3 floor at the context. `sni` is only used on iOS
+/// (the SecTrust verify callback needs the hostname).
+fn build_standard_connector(_sni: &str) -> std::io::Result<boring::ssl::SslConnector> {
     let method = SslMethod::tls();
     let mut builder = SslConnector::builder(method).map_err(|e| {
         std::io::Error::new(
@@ -452,12 +476,9 @@ async fn connect_standard(
     // The same groups as every other connector: post-quantum hybrid first.
     set_key_exchange_groups(&mut builder)?;
 
-    // SNI hostname
-    let sni = sni_hostname.unwrap_or(host);
-
     // Certificate verification
     #[cfg(target_os = "ios")]
-    set_ios_cert_verify(&mut builder, sni);
+    set_ios_cert_verify(&mut builder, _sni);
 
     #[cfg(not(target_os = "ios"))]
     {
@@ -475,22 +496,7 @@ async fn connect_standard(
     }
 
     disable_early_data(&mut builder);
-    let connector = builder.build();
-    let config = connector.configure().map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("Failed to configure SSL: {}", e),
-        )
-    })?;
-
-    let stream = tokio_boring::connect(config, sni, tcp).await.map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("TLS handshake failed: {}", e),
-        )
-    })?;
-
-    Ok(BoringTlsStream::new(stream))
+    Ok(builder.build())
 }
 
 /// No store given: BoringSSL's default paths, except on Android, where they
@@ -593,6 +599,27 @@ mod tests {
     fn test_fingerprint_default_is_chrome() {
         let fp: TlsFingerprint = Default::default();
         assert_eq!(fp, TlsFingerprint::Chrome);
+    }
+
+    /// The standard connector floors at TLS 1.3 the same way; without the
+    /// floor call in `build_standard_connector` BoringSSL would default
+    /// to TLS 1.2, and this context check goes red directly.
+    #[test]
+    fn connect_standard_floor_is_tls13() {
+        let connector = build_standard_connector("example.test").expect("connector builds");
+        let ctx = connector.context().as_ptr();
+        unsafe {
+            assert_eq!(
+                boring_sys::SSL_CTX_get_min_proto_version(ctx),
+                boring_sys::TLS1_3_VERSION as u16,
+                "min"
+            );
+            assert_eq!(
+                boring_sys::SSL_CTX_get_max_proto_version(ctx),
+                boring_sys::TLS1_3_VERSION as u16,
+                "max"
+            );
+        }
     }
 
     /// The 1.3 floor is pinned at the context: deleting the floor calls

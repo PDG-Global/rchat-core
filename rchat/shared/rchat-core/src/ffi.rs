@@ -4909,6 +4909,14 @@ pub(crate) mod tests {
     fn c(s: &str) -> CString {
         CString::new(s).unwrap()
     }
+    /// Wipe a test string's bytes before freeing them, so no seed-shaped
+    /// hex run lingers in the heap to be reused under another test's probe
+    /// (alloc_probe: heap memory is shared across tests).
+    fn wiped<B: Into<Vec<u8>>>(b: B) {
+        let mut b = b.into();
+        zeroize::Zeroize::zeroize(b.as_mut_slice());
+        drop(b);
+    }
     fn s(p: *const c_char) -> String {
         unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_string()
     }
@@ -5272,7 +5280,13 @@ pub(crate) mod tests {
     fn seed_json_error_paths_keep_their_codes() {
         let _g = FFI_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let seed = "ab".repeat(64);
-        let check = |json: String| unsafe { rchat_validate_identity(c(&json).as_ptr()) };
+        let check = |json: String| {
+            let json_c = c(&json);
+            let out = unsafe { rchat_validate_identity(json_c.as_ptr()) };
+            wiped(json_c);
+            wiped(json);
+            out
+        };
         let ok = format!(r#"{{"seed":"{seed}","signing_pubkey":"aa","agreement_pubkey":"bb"}}"#);
         assert_eq!(check(ok), 0);
         // Seed read, then bad syntax.
@@ -5308,6 +5322,8 @@ pub(crate) mod tests {
         assert!(LAST_ERROR
             .with(|e| e.borrow().1.clone())
             .contains("Invalid config JSON"));
+        wiped(bad);
+        wiped(seed);
         rchat_disconnect();
     }
 
@@ -5999,10 +6015,11 @@ pub(crate) mod tests {
         let identity = c(&format!(
             r#"{{"seed":"{seed}","signing_pubkey":"x","agreement_pubkey":"y"}}"#
         ));
-        let hits = crate::alloc_probe::freed_hex_seeds(|| {
+        let hits = crate::alloc_probe::freed_hex_seed([0xcd; 64], || {
             assert_eq!(unsafe { rchat_validate_identity(identity.as_ptr()) }, 0);
         });
         assert_eq!(hits, 0, "rchat_validate_identity");
+        wiped(identity);
 
         let config = c(&format!(
             r#"{{"server_url":"ws://127.0.0.1:9","identity_key_seed":"{seed}",
@@ -6010,10 +6027,12 @@ pub(crate) mod tests {
             "enable_delivery_confirmation":false,"keepalive_interval_secs":30,
             "tls_fingerprint":"None"}}"#
         ));
-        let hits = crate::alloc_probe::freed_hex_seeds(|| {
+        let hits = crate::alloc_probe::freed_hex_seed([0xcd; 64], || {
             assert_ne!(unsafe { rchat_connect(config.as_ptr()) }, 0);
         });
         assert_eq!(hits, 0, "rchat_connect");
+        wiped(config);
+        wiped(seed);
         rchat_disconnect();
     }
 
@@ -6057,8 +6076,9 @@ pub(crate) mod tests {
             9
         );
         assert_eq!(rchat_last_error_code(), 9);
+        wiped(both);
 
-        let hits = crate::alloc_probe::freed_hex_seeds(|| {
+        let hits = crate::alloc_probe::freed_hex_seed([0xcd; 64], || {
             // Nothing listens on :9, so the connect itself fails — after
             // the seed was taken in.
             let code = unsafe { rchat_connect_with_seed(plain.as_ptr(), seed.as_ptr(), 64) };
@@ -6089,7 +6109,7 @@ pub(crate) mod tests {
             "cd".repeat(64)
         ));
         let seed = [0xcdu8; 64];
-        let hits = crate::alloc_probe::freed_hex_seeds(|| {
+        let hits = crate::alloc_probe::freed_hex_seed(seed, || {
             assert_eq!(
                 unsafe { rchat_connect_with_seed(plain.as_ptr(), seed.as_ptr(), 64) },
                 8
@@ -6097,6 +6117,7 @@ pub(crate) mod tests {
             assert_eq!(unsafe { rchat_connect(with_seed.as_ptr()) }, 8);
         });
         assert_eq!(hits, 0);
+        wiped(with_seed);
     }
 
     /// I-8: generation hands the seed out by buffer; the staged identity is

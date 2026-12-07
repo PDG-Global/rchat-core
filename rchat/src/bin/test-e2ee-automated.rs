@@ -569,8 +569,19 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
         //    note the session when it forms, one canned reply per new text.
         for (ik, card) in peers.iter() {
             if !asked.contains_key(ik) {
-                me.ask(card)?;
-                asked.insert(ik.clone(), ());
+                match me.ask(card) {
+                    Ok(()) => {
+                        asked.insert(ik.clone(), ());
+                    }
+                    Err(e) => {
+                        // One peer's failure must not end the run: log it,
+                        // stop asking this peer, keep serving everyone else.
+                        result("ask_failed", ik);
+                        eprintln!("ask failed for {}: {e}", &ik[..8.min(ik.len())]);
+                        asked.insert(ik.clone(), ());
+                        continue;
+                    }
+                }
             }
             if !established.contains_key(ik) && me.client.has_session(ik.clone()) {
                 established.insert(ik.clone(), ());
@@ -581,8 +592,21 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
             // Per-peer reply cap: past it the peer goes silent (its texts
             // are still received), everyone else keeps being served.
             while *count < total && *count < args.accept_any_max_replies {
-                *count += 1;
-                sent_ids.push(me.send(card, &format!("msg-{count} from {}", me.name))?);
+                match me.send(card, &format!("msg-{count} from {}", me.name)) {
+                    Ok(id) => {
+                        *count += 1;
+                        sent_ids.push(id);
+                    }
+                    Err(e) => {
+                        // One peer's failure must not end the run: log it,
+                        // stop replying to this peer (its texts are still
+                        // received), keep serving everyone else.
+                        result("send_failed", ik);
+                        eprintln!("send failed for {}: {e}", &ik[..8.min(ik.len())]);
+                        *count = total;
+                        break;
+                    }
+                }
             }
             if total > args.accept_any_max_replies && capped.insert(ik.clone()) {
                 result("reply_cap_reached", ik);
@@ -594,7 +618,16 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
         }
         // 4. Wait for anything new: a knock, or a text from any served peer.
         let base_requests = seen_requests;
-        let base_texts: HashMap<String, usize> = answered.clone();
+        // New text means past what we have SEEN, not past what we answered:
+        // a peer over the reply cap has more texts than answers, and basing
+        // the wait on the answer count would make it return at once, so the
+        // loop would spin at 100% CPU until the deadline.
+        let base_texts: HashMap<String, usize> = me.snapshot(|r| {
+            peers
+                .keys()
+                .map(|ik| (ik.clone(), r.texts_from(ik).len()))
+                .collect()
+        });
         let watch: Vec<String> = peers.keys().cloned().collect();
         if !me.wait(left, |r| {
             r.requests.len() > base_requests
