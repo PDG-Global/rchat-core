@@ -4723,10 +4723,15 @@ mod tests {
     #[test]
     fn seed_loading_frees_no_hex_copy() {
         let seed = "ab".repeat(64);
-        let hits = crate::alloc_probe::freed_hex_seeds(|| {
+        let hits = crate::alloc_probe::freed_hex_seed([0xab; 64], || {
             assert!(identity_from_seed_hex(&seed).is_ok());
         });
         assert_eq!(hits, 0);
+        // Wiped before the free: heap memory is reused across tests, so an
+        // unwiped fixture could trip another test's probe (alloc_probe).
+        let mut seed = seed.into_bytes();
+        zeroize::Zeroize::zeroize(seed.as_mut_slice());
+        drop(seed);
     }
 
     /// C-10: the seed never shows in Debug output, is gone from the
@@ -4749,6 +4754,10 @@ mod tests {
         assert!(!err.contains("position"), "{err}");
         assert!(identity_from_seed_hex(&seed).is_ok());
         assert!(identity_from_seed_hex(&"cd".repeat(32)).is_ok());
+        // Wiped before the free, as in `seed_loading_frees_no_hex_copy`.
+        let mut seed = seed.into_bytes();
+        zeroize::Zeroize::zeroize(seed.as_mut_slice());
+        drop(seed);
     }
 
     /// Task 24 / C-23: the last reference to a client may go on a runtime

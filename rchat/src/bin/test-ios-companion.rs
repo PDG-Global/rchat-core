@@ -98,12 +98,32 @@ fn main() -> ExitCode {
     }
 }
 
+/// Read a seed from a file, refusing anything group/world-readable: seeds
+/// regenerate private keys, so they are credentials and the file must be
+/// 0600; a check that can't fail isn't one.
+fn read_seed_file(path: &std::path::Path) -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = std::fs::metadata(path)
+            .map_err(|e| format!("--seed-file: {}: {e}", path.display()))?
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "--seed-file: {} is not 0600 — seeds are credentials; chmod 600 first",
+                path.display()
+            ));
+        }
+    }
+    Ok(std::fs::read_to_string(path)
+        .map_err(|e| format!("--seed-file: {}: {e}", path.display()))?
+        .trim()
+        .to_string())
+}
+
 fn run(args: &Args) -> Result<(), String> {
     let seed = match &args.seed_file {
-        Some(f) => std::fs::read_to_string(f)
-            .map_err(|e| format!("--seed-file: {e}"))?
-            .trim()
-            .to_string(),
+        Some(f) => read_seed_file(f)?,
         None => args.seed.clone(),
     };
     if args.demo && (seed.is_empty() || seed == "ios-companion") {
