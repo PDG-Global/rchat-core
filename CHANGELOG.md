@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.3 (2026-12-08)
+
+Documentation and test tooling only. The relay, the core library and the wire protocol are unchanged from 2.1.2; apps and relays interoperate exactly as before.
+
+- Documentation: README and SECURITY.md brought up to date with the 2.1 line — protocol v3, the hybrid post-quantum key agreement, message requests and TLS key exchange with classical authentication, the current feature list, the fuller metadata disclosure (including that an ask to open a circuit names its target for up to about ten minutes at a time), and a per-component supported-versions table.
+- Tests: the JNI parity tests resolve the app's Kotlin bridge via RCHAT_APP_TREE again and fail loudly instead of silently running zero tests when it points at the wrong tree; the log-capture secret check also matches upper-case hex; seed-carrying test temporaries are wiped before they are freed; and one malformed knock can no longer end the accept-any demo client's run for everyone else.
+
 ## 2.1.2 (2026-12-08)
 
 Security fixes. Relay operators should update for the JSON and URL parsing fixes; apps keep working with 2.1.1 relays in both directions.
