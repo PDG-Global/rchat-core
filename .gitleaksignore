@@ -1,0 +1,20 @@
+# False positives verified by hand on 2026-12-07.
+# Every entry is documentation or a published test vector, never a credential:
+#  - CHANGELOG.md and src/tls_pq.rs — prose naming the hybrid group
+#    X25519MLKEM768; that is the IANA group name in text, not a key.
+#  - src/signaling/outbound_tests.rs, src/signaling/proxy_source_tests.rs and
+#    src/decoy.rs — the RFC 6455 sample WebSocket keys ("dGhlIHNhbXBsZSBub25jZQ==" =
+#    "the sample nonce", "dGhlIHNhbXBsZQ==" = "the sample"), literals in test vectors.
+#  - src/bin/test-e2ee-automated.rs — the synthetic test seed
+#    "0123456789abcdef0123456789abcdef" used by the e2ee test client.
+# Nothing below fingerprints a live value.
+#
+# This list is read by the nightly scan-history job (`gitleaks git --log-opts="--all"`):
+# its fingerprints are commit-prefixed, so each location appears once per commit whose
+# diff introduces the line. Line numbers drift when the files move: re-verify in the same PR.
+6bbd1be288b802f822545ce36d5ef76c779f0e83:CHANGELOG.md:generic-api-key:11
+6bbd1be288b802f822545ce36d5ef76c779f0e83:rchat/src/tls_pq.rs:generic-api-key:1
+3f38440ac8572d01cf541f98c62ac267ea8fedb5:rchat/src/signaling/outbound_tests.rs:generic-api-key:351
+3f38440ac8572d01cf541f98c62ac267ea8fedb5:rchat/src/signaling/proxy_source_tests.rs:generic-api-key:177
+3f38440ac8572d01cf541f98c62ac267ea8fedb5:rchat/src/decoy.rs:generic-api-key:958
+3f38440ac8572d01cf541f98c62ac267ea8fedb5:rchat/src/bin/test-e2ee-automated.rs:generic-api-key:695

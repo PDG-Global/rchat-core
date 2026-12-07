@@ -206,6 +206,31 @@ pub fn read_records(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     Ok(out)
 }
 
+/// Delete every peer's session record in `dir` (the 32-hex `<key>.rcs`
+/// files; the meta record stays), returning how many went. A record key is
+/// a keyed hash of the peer, so the peers cannot be listed, only dropped.
+/// Call before `Peer::new` imports the directory.
+pub fn wipe_peer_records(dir: &Path) -> Result<usize, String> {
+    let mut n = 0;
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Ok(0);
+    };
+    for entry in rd {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let hexname = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if path.extension().is_some_and(|e| e == "rcs")
+            && hexname.len() == 32
+            && hexname
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 /// A software P-256 device key (test only; the app's lives in the Secure
 /// Enclave), derived from a seed text.
 pub fn soft_device_key(seed: &str) -> Result<p256::ecdsa::SigningKey, String> {
@@ -318,6 +343,9 @@ pub struct Recorded {
     /// `--timer-override-secs` (test client only): every countdown is this
     /// long instead of the message's `expire_secs`.
     pub timer_override: Option<Duration>,
+    /// Never track disappearing countdowns or sent expiries (the demo
+    /// contact drops what it takes at once; nothing may pile up).
+    pub no_expiry: bool,
 }
 
 impl Recorded {
@@ -394,6 +422,7 @@ impl Recorded {
     /// Start the countdown of a disappearing message (`secs` > 0).
     fn start_countdown(&mut self, id: &str, secs: u32) {
         if secs == 0
+            || self.no_expiry
             || self.expiry.iter().any(|(i, _)| i == id)
             || self.purged.iter().any(|p| p == id)
         {
@@ -661,6 +690,15 @@ impl Peer {
         let mut sent_log = None;
         if let Some(dir) = state_dir {
             std::fs::create_dir_all(&dir).map_err(|e| format!("state dir: {e}"))?;
+            // The dir holds sealed session records and the demo contact's
+            // accepted-peers file: owner-only, always (create_dir_all keeps
+            // an existing dir's permissions, so set them explicitly).
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("state dir: {e}"))?;
+            }
             let log = dir.join(SENT_LOG);
             if let Ok(text) = std::fs::read_to_string(&log) {
                 let mut r = rec.lock().unwrap();
@@ -685,6 +723,14 @@ impl Peer {
             card,
             sent_log,
         })
+    }
+
+    /// Stop logging sent messages to `<state dir>/sent.jsonl` (a long-running
+    /// peer such as the demo contact would grow it without bound), and stop tracking disappearing countdowns.
+    pub fn without_sent_log(mut self) -> Peer {
+        self.sent_log = None;
+        self.rec.lock().unwrap().no_expiry = true;
+        self
     }
 
     /// Connect and publish; succeeds only once the relay accepted the
@@ -774,6 +820,9 @@ impl Peer {
     /// countdown now.
     fn note_expire(&self, id: &str, secs: u32) {
         let mut r = self.rec.lock().unwrap();
+        if r.no_expiry {
+            return;
+        }
         r.sent_expire.insert(id.to_string(), secs);
         if r.acks.iter().any(|a| a == id) {
             r.start_countdown(id, secs);

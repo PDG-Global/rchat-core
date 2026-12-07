@@ -168,6 +168,29 @@ impl AsyncWrite for BoringTlsStream {
     }
 }
 
+/// TLS 1.3 only, for every client connector. Propagate, as the ALPN
+/// calls do: a floor the builder refuses must fail the connector, not
+/// build one without it.
+fn floor_tls13(builder: &mut SslConnectorBuilder) -> std::io::Result<()> {
+    builder
+        .set_min_proto_version(Some(SslVersion::TLS1_3))
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("Failed to floor the TLS version at 1.3: {}", e),
+            )
+        })?;
+    builder
+        .set_max_proto_version(Some(SslVersion::TLS1_3))
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("Failed to cap the TLS version at 1.3: {}", e),
+            )
+        })?;
+    Ok(())
+}
+
 /// Build the TLS connector for the non-`None` profiles:
 /// - TLS 1.3 only (no TLS 1.2)
 /// - BoringSSL's default TLS 1.3 cipher suites
@@ -194,9 +217,7 @@ fn build_chrome_connector(
         )
     })?;
 
-    // TLS 1.3 only
-    let _ = builder.set_min_proto_version(Some(SslVersion::TLS1_3));
-    let _ = builder.set_max_proto_version(Some(SslVersion::TLS1_3));
+    floor_tls13(&mut builder)?;
 
     // Set ALPN to http/1.1 only (critical for WebSocket compatibility)
     builder.set_alpn_protos(b"\x08http/1.1").map_err(|e| {
@@ -418,9 +439,7 @@ async fn connect_standard(
         )
     })?;
 
-    // TLS 1.3
-    let _ = builder.set_min_proto_version(Some(SslVersion::TLS1_3));
-    let _ = builder.set_max_proto_version(Some(SslVersion::TLS1_3));
+    floor_tls13(&mut builder)?;
 
     // ALPN: http/1.1 for WebSocket
     builder.set_alpn_protos(b"\x08http/1.1").map_err(|e| {
@@ -574,5 +593,28 @@ mod tests {
     fn test_fingerprint_default_is_chrome() {
         let fp: TlsFingerprint = Default::default();
         assert_eq!(fp, TlsFingerprint::Chrome);
+    }
+
+    /// The 1.3 floor is pinned at the context: deleting the floor calls
+    /// turns this red. Without them the context would default to TLS 1.2,
+    /// so the context check convicts a removed floor directly (a wire test
+    /// could not: it would just see a classical handshake succeed).
+    #[test]
+    fn connector_floor_is_tls13() {
+        let connector =
+            build_chrome_connector("example.test", None, false, None).expect("connector builds");
+        let ctx = connector.context().as_ptr();
+        unsafe {
+            assert_eq!(
+                boring_sys::SSL_CTX_get_min_proto_version(ctx),
+                boring_sys::TLS1_3_VERSION as u16,
+                "min"
+            );
+            assert_eq!(
+                boring_sys::SSL_CTX_get_max_proto_version(ctx),
+                boring_sys::TLS1_3_VERSION as u16,
+                "max"
+            );
+        }
     }
 }
