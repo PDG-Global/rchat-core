@@ -178,6 +178,12 @@ fn load_accepted(dir: &std::path::Path) -> Result<Vec<Card>, String> {
     Ok(out)
 }
 
+/// The first 8 chars of an identity for log lines; never panics on short
+/// or non-ASCII ids (malformed knocks reach this via the error paths).
+fn short(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
 fn save_accepted(dir: &std::path::Path, card: &Card) -> Result<(), String> {
     use std::io::Write as _;
     let path = dir.join(ACCEPTED_LOG);
@@ -510,10 +516,7 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
                 Some(req.kem_hex.clone()),
             ) {
                 result("pin_failed", &req.identity_hex);
-                eprintln!(
-                    "pin failed for {}: {e}",
-                    &req.identity_hex[..8.min(req.identity_hex.len())]
-                );
+                eprintln!("pin failed for {}: {e}", short(&req.identity_hex));
                 continue;
             }
             if !req.intro_message_id_hex.is_empty() {
@@ -522,14 +525,10 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
                     .mark_message_seen(req.identity_hex.clone(), req.intro_message_id_hex.clone())
                 {
                     result("seen_failed", &req.identity_hex);
-                    eprintln!(
-                        "mark seen failed for {}: {e}",
-                        &req.identity_hex[..8.min(req.identity_hex.len())]
-                    );
+                    eprintln!("mark seen failed for {}: {e}", short(&req.identity_hex));
                     continue;
                 }
             }
-            result("accepted", &req.identity_hex);
             // Card.kem is base64 (me.pin decodes it); the request carries
             // the same key as hex — convert so the persisted card
             // round-trips through the next run's re-pin.
@@ -542,13 +541,14 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
                     result("bad_kem", &req.identity_hex);
                     eprintln!(
                         "accepted knock: bad kem hex for {}",
-                        &req.identity_hex[..8.min(req.identity_hex.len())]
+                        short(&req.identity_hex)
                     );
                     continue;
                 }
             };
+            result("accepted", &req.identity_hex);
             let card = Card {
-                name: format!("peer-{}", &req.identity_hex[..8]),
+                name: format!("peer-{}", short(&req.identity_hex)),
                 ik: req.identity_hex.clone(),
                 ak: req.agreement_hex.clone(),
                 dk: None,
@@ -562,10 +562,7 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
             if let Some(dir) = &args.state_dir {
                 if let Err(e) = save_accepted(dir, &card) {
                     result("save_failed", &req.identity_hex);
-                    eprintln!(
-                        "saving accepted peer {}: {e}",
-                        &req.identity_hex[..8.min(req.identity_hex.len())]
-                    );
+                    eprintln!("saving accepted peer {}: {e}", short(&req.identity_hex));
                 }
             }
             peers.insert(req.identity_hex.clone(), card);
@@ -1277,6 +1274,16 @@ fn report(me: &Peer, peer: &Card) {
 mod tests {
     use super::harness::{read_records, Card, CardDk, FileSink};
     use rchat_core::state_store::StateSink;
+
+    #[test]
+    fn short_never_panics_on_short_or_non_ascii_ids() {
+        assert_eq!(super::short("abcdef01abcdef02"), "abcdef01");
+        assert_eq!(super::short("abc"), "abc");
+        assert_eq!(super::short(""), "");
+        // 8 bytes that are not one char each: byte slicing would panic here.
+        let non_ascii = "日本語abc";
+        assert_eq!(super::short(non_ascii), non_ascii);
+    }
 
     fn key64(c: char) -> String {
         c.to_string().repeat(64)
