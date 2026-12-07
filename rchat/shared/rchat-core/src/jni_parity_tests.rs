@@ -4,15 +4,30 @@
 //! Kotlin error enum mirrors `ffi.rs`'s table and the event kinds match.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 const JNI_RS: &str = include_str!("jni.rs");
 const FFI_RS: &str = include_str!("ffi.rs");
-const KT_CORE: &str =
-    include_str!("../../../android/app/src/main/java/net/rchat/client/core/RChatCore.kt");
-const KT_ERRORS: &str =
-    include_str!("../../../android/app/src/main/java/net/rchat/client/core/CoreError.kt");
-const KT_KINDS: &str =
-    include_str!("../../../android/app/src/main/java/net/rchat/client/core/CoreEventKind.kt");
+
+// The Kotlin bridge lives in the app repo; build.rs resolves its directory
+// (RCHAT_APP_TREE, or the legacy in-repo layout) and passes it here.
+fn bridge_file(name: &str) -> String {
+    std::fs::read_to_string(std::path::Path::new(env!("RCHAT_BRIDGE_DIR")).join(name))
+        .unwrap_or_else(|e| panic!("cannot read the Kotlin bridge {name}: {e}"))
+}
+
+fn kt_core() -> &'static str {
+    static L: OnceLock<String> = OnceLock::new();
+    L.get_or_init(|| bridge_file("RChatCore.kt"))
+}
+fn kt_errors() -> &'static str {
+    static L: OnceLock<String> = OnceLock::new();
+    L.get_or_init(|| bridge_file("CoreError.kt"))
+}
+fn kt_kinds() -> &'static str {
+    static L: OnceLock<String> = OnceLock::new();
+    L.get_or_init(|| bridge_file("CoreEventKind.kt"))
+}
 
 const EXPORT_PREFIX: &str = "fn Java_net_rchat_client_core_RChatCore_";
 
@@ -60,7 +75,7 @@ fn exports() -> BTreeMap<String, (Vec<String>, String, String)> {
 /// Each Kotlin `external fun`: name → (parameter types, return type).
 fn kotlin_externals() -> BTreeMap<String, (Vec<String>, String)> {
     let mut out = BTreeMap::new();
-    for line in KT_CORE.lines() {
+    for line in kt_core().lines() {
         let Some(i) = line.find("external fun ") else {
             continue;
         };
@@ -130,7 +145,7 @@ fn table_exports_and_kotlin_agree() {
     let k: BTreeSet<&str> = kotlin.keys().map(String::as_str).collect();
     assert_eq!(t, e, "JNI_TO_FFI vs exports");
     assert_eq!(t, k, "JNI_TO_FFI vs RChatCore.kt");
-    let external_lines = KT_CORE
+    let external_lines = kt_core()
         .lines()
         .filter(|l| l.contains("external fun "))
         .count();
@@ -211,7 +226,7 @@ fn kotlin_error_enum_mirrors_the_ffi_table() {
                 .ok()
         })
         .collect();
-    let kt_codes: BTreeSet<i32> = KT_ERRORS
+    let kt_codes: BTreeSet<i32> = kt_errors()
         .lines()
         .filter_map(|l| {
             let l = l.trim();
@@ -295,7 +310,7 @@ const ERROR_NAMES: &[(&str, i32, &[&str])] = &[
 fn kotlin_error_names_match_codes_and_error_mapping() {
     // Kotlin (name, code) pairs, no duplicates of either.
     let mut kt: Vec<(String, i32)> = Vec::new();
-    for l in KT_ERRORS.lines() {
+    for l in kt_errors().lines() {
         let l = l.trim();
         let (Some(open), Some(close)) = (l.find('('), l.find(')')) else {
             continue;
@@ -362,8 +377,8 @@ fn jvm_type(kotlin: &str) -> &'static str {
 /// descriptor must exist in Kotlin with exactly those descriptors.
 #[test]
 fn handler_descriptors_match_kotlin_interface() {
-    let start = KT_CORE.find("interface CoreEventHandler {").unwrap();
-    let body = &KT_CORE[start..start + KT_CORE[start..].find("\n}\n").unwrap()];
+    let start = kt_core().find("interface CoreEventHandler {").unwrap();
+    let body = &kt_core()[start..start + kt_core()[start..].find("\n}\n").unwrap()];
     let mut found: BTreeSet<(String, String)> = BTreeSet::new();
     for l in body.lines() {
         let Some(i) = l.find("    fun ") else {
@@ -413,7 +428,7 @@ fn event_kinds_match() {
         ("TIMER_CHANGED", kind::TIMER_CHANGED),
         ("FILE_BLOCKED", kind::FILE_BLOCKED),
     ]);
-    let kt: BTreeMap<String, i32> = KT_KINDS
+    let kt: BTreeMap<String, i32> = kt_kinds()
         .lines()
         .filter_map(|l| {
             let l = l.trim().strip_prefix("const val ")?;
