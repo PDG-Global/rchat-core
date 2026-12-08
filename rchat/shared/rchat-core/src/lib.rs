@@ -60,6 +60,8 @@ pub mod invite;
 pub mod jni;
 #[cfg(all(test, rchat_app_tree))]
 mod jni_parity_tests;
+#[cfg(test)]
+mod kdf_kat_tests;
 pub mod kem;
 pub mod keyauth;
 pub mod knock;
