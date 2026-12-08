@@ -235,7 +235,8 @@ impl CircuitToken {
 
         type HmacSha256 = Hmac<Sha256>;
 
-        let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&self.key).expect("HMAC can take key of any size");
+        let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&self.key)
+            .expect("HMAC can take key of any size");
         mac.update(circuit_id.as_ref());
         mac.update(payload);
         let result = mac.finalize().into_bytes();

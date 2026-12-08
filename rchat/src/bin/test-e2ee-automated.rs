@@ -720,10 +720,7 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
             // log it, stop replying to this peer, keep serving everyone
             // else.
             let mut welcome_len = 0usize;
-            if args.accept_any_welcome
-                && established.contains_key(ik)
-                && !welcomed.contains(ik)
-            {
+            if args.accept_any_welcome && established.contains_key(ik) && !welcomed.contains(ik) {
                 let recorded = match &args.state_dir {
                     Some(dir) => match record_welcomed(dir, ik) {
                         Ok(()) => true,
@@ -751,7 +748,10 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
                             }
                             Err(e) => {
                                 result("send_failed", ik);
-                                eprintln!("welcome send failed for {}: {e}", &ik[..8.min(ik.len())]);
+                                eprintln!(
+                                    "welcome send failed for {}: {e}",
+                                    &ik[..8.min(ik.len())]
+                                );
                                 send_failed.insert(ik.clone());
                                 break;
                             }
@@ -1485,9 +1485,16 @@ mod tests {
             while super::may_reply(replies, wl, max) {
                 replies += 1;
             }
-            assert!(replies + wl <= max, "welcome + replies stay capped (max={max})");
+            assert!(
+                replies + wl <= max,
+                "welcome + replies stay capped (max={max})"
+            );
             if max > super::WELCOME_LINE_COUNT {
-                assert_eq!(wl, super::WELCOME_LINE_COUNT, "full sequence fits (max={max})");
+                assert_eq!(
+                    wl,
+                    super::WELCOME_LINE_COUNT,
+                    "full sequence fits (max={max})"
+                );
                 assert_eq!(
                     replies,
                     max - super::WELCOME_LINE_COUNT,

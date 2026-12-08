@@ -1118,14 +1118,14 @@ impl DoubleRatchet {
         type HmacSha256 = hmac::Hmac<Sha256>;
 
         // Message key: HMAC-SHA256(chain_key, 0x01)
-        let mut mac: HmacSha256 =
-            <HmacSha256 as KeyInit>::new_from_slice(chain_key).expect("HMAC can take key of any size");
+        let mut mac: HmacSha256 = <HmacSha256 as KeyInit>::new_from_slice(chain_key)
+            .expect("HMAC can take key of any size");
         mac.update(&[0x01]);
         let message_key: [u8; 32] = mac.finalize().into_bytes()[..32].try_into().unwrap();
 
         // New chain key: HMAC-SHA256(chain_key, 0x02)
-        let mut mac: HmacSha256 =
-            <HmacSha256 as KeyInit>::new_from_slice(chain_key).expect("HMAC can take key of any size");
+        let mut mac: HmacSha256 = <HmacSha256 as KeyInit>::new_from_slice(chain_key)
+            .expect("HMAC can take key of any size");
         mac.update(&[0x02]);
         let new_chain_key: [u8; 32] = mac.finalize().into_bytes()[..32].try_into().unwrap();
 
