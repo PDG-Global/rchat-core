@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.4 (2026-12-08)
+
+Test tooling and documentation only. The relay, the core library and the wire protocol are unchanged from 2.1.3; apps and relays interoperate exactly as before.
+
+- Test client: new opt-in `--accept-any-welcome` for accept-any mode. After a peer's session forms it sends a canned four-line welcome, at most once per peer — the peer is recorded in the state dir before sending, so a restart never sends it again — and the welcome is charged to the same per-peer reply budget as ordinary replies. The contact name in the lines comes from `--name`. Off by default.
+- SECURITY.md: the private advisory form is now the first way to report vulnerabilities, with the email as the alternative, and the general-questions link points at Issues.
+
 ## 2.1.3 (2026-12-08)
 
 Documentation and test tooling only. The relay, the core library and the wire protocol are unchanged from 2.1.2; apps and relays interoperate exactly as before.
