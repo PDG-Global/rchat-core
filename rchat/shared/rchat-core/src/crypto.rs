@@ -1113,18 +1113,19 @@ impl DoubleRatchet {
     /// KDF for chain key: derives message key and new chain key
     /// Whitepaper: HMAC-SHA256 with constants 0x01 (message key) and 0x02 (chain key)
     fn kdf_message_key(chain_key: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+        use hmac::KeyInit;
         use hmac::Mac;
         type HmacSha256 = hmac::Hmac<Sha256>;
 
         // Message key: HMAC-SHA256(chain_key, 0x01)
         let mut mac: HmacSha256 =
-            Mac::new_from_slice(chain_key).expect("HMAC can take key of any size");
+            <HmacSha256 as KeyInit>::new_from_slice(chain_key).expect("HMAC can take key of any size");
         mac.update(&[0x01]);
         let message_key: [u8; 32] = mac.finalize().into_bytes()[..32].try_into().unwrap();
 
         // New chain key: HMAC-SHA256(chain_key, 0x02)
         let mut mac: HmacSha256 =
-            Mac::new_from_slice(chain_key).expect("HMAC can take key of any size");
+            <HmacSha256 as KeyInit>::new_from_slice(chain_key).expect("HMAC can take key of any size");
         mac.update(&[0x02]);
         let new_chain_key: [u8; 32] = mac.finalize().into_bytes()[..32].try_into().unwrap();
 
@@ -1259,13 +1260,13 @@ impl DoubleRatchet {
 
 /// Compute HMAC-SHA256-128 authentication tag
 pub fn compute_auth_tag(circuit_id: &[u8; 16], payload: &[u8], token_key: &[u8; 32]) -> [u8; 16] {
-    use hmac::Mac;
+    use hmac::{KeyInit, Mac};
     use sha2::Sha256;
 
     type HmacSha256 = hmac::Hmac<Sha256>;
 
     let mut mac: HmacSha256 =
-        Mac::new_from_slice(token_key).expect("HMAC can take key of any size");
+        <HmacSha256 as KeyInit>::new_from_slice(token_key).expect("HMAC can take key of any size");
     Mac::update(&mut mac, circuit_id);
     Mac::update(&mut mac, payload);
     let result = mac.finalize();

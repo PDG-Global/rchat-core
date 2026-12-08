@@ -248,7 +248,7 @@ impl StateKeys {
 
     pub fn record_key_for(&self, peer_ik: &[u8; 32]) -> String {
         let mut mac =
-            <Hmac<Sha256> as Mac>::new_from_slice(&*self.state_key).expect("any key length");
+            <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&*self.state_key).expect("any key length");
         mac.update(b"rchat/state-record/v1\0");
         mac.update(peer_ik);
         hex::encode(&mac.finalize().into_bytes()[..16])

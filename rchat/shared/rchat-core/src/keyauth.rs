@@ -9,7 +9,7 @@ use crate::crypto::IdentityKeyPair;
 use crate::kem::{self, KEM_PK_LEN};
 use ed25519_dalek::{Signature, VerifyingKey};
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
@@ -355,26 +355,37 @@ fn run_below<R>(hk: &Hkdf<Sha256>, f: impl FnOnce(&Hkdf<Sha256>) -> R) -> R {
     f(hk)
 }
 
-/// The byte size of `Hkdf<Sha256>` this wipe was reviewed for: three SHA-256
-/// cores (`[u32; 8]` state + `u64` block count each), nothing else. hmac's
-/// `reset` feature, which `p256` enables (ecdsa signing → rfc6979, Task 6b),
-/// adds the third, `ipad_digest`, a PRK-keyed core like the other two. A
+/// The byte size of `Hkdf<Sha256>` this wipe was reviewed for: `Hkdf` is
+/// `GenericHkdf { hmac: Hmac<Sha256> }`, and hmac 0.13's `Hmac` is the
+/// buffered wrapper `{ core: HmacCore, buffer: BlockBuffer }` — an
+/// `HmacCore` of two SHA-256 cores (`Sha256VarCore { state: [u32; 8],
+/// block_len: u64 }`, `digest` and `opad_digest`; hmac's `reset` feature no
+/// longer adds a third, `ipad_digest` core to this type — that variant is
+/// the separate `HmacReset` now) plus the 64-byte eager block buffer. A
 /// dependency bump that changes it fails to build.
-pub(crate) const HKDF_SHA256_REVIEWED_SIZE: usize = 3 * (8 * 4 + 8);
+pub(crate) const HKDF_SHA256_REVIEWED_SIZE: usize = 2 * (8 * 4 + 8) + 64;
 // A layout change is a build error, not silent UB in `wipe_hkdf`.
 const _: () = assert!(std::mem::size_of::<Hkdf<Sha256>>() == HKDF_SHA256_REVIEWED_SIZE);
-const _: () = assert!(!std::mem::needs_drop::<Hkdf<Sha256>>());
+// hkdf 0.12's type had no drop glue; hmac 0.13's has some, from
+// `BlockBuffer`'s `Drop` impl, which is empty (or, with the `zeroize`
+// feature, only writes zeros over the buffer). It never reads the value,
+// so dropping the zeroed instance is sound — but a bump that changes this
+// must again fail here, not silently in `wipe_hkdf`.
+const _: () = assert!(std::mem::needs_drop::<Hkdf<Sha256>>());
 
 /// Zero an HKDF-SHA256 instance in place. Not generic on purpose
 /// (completion review L1): zeroing is only valid for a type made of plain
 /// integers, which this one is (see `HKDF_SHA256_REVIEWED_SIZE`).
 fn wipe_hkdf(hk: &mut Hkdf<Sha256>) {
-    // SAFETY: `Hkdf<Sha256>` (hkdf 0.12 / hmac 0.12 / sha2 0.10) is
-    // `HmacCore<Sha256>`: three `Sha256VarCore { state: [u32; 8],
-    // block_len: u64 }` (`digest`, `opad_digest` and, with hmac's `reset`
-    // feature, `ipad_digest`) and a `PhantomData`. No references, niches, enums or drop glue,
-    // so all-zero bytes are a valid value, as `zeroize_flat_type` requires;
-    // the layout is pinned by `hkdf_layout_is_the_reviewed_one`.
+    // SAFETY: `Hkdf<Sha256>` (hkdf 0.13 / hmac 0.13 / sha2 0.11) is
+    // `Hmac<Sha256>`: two `Sha256VarCore { state: [u32; 8], block_len: u64 }`
+    // (`digest` and `opad_digest`), a 64-byte eager `BlockBuffer` and no
+    // other state. No references, niches or enums, so all-zero bytes are a
+    // valid value, as `zeroize_flat_type` requires. Its only drop glue is
+    // `BlockBuffer`'s `Drop`, which never reads the value (empty, or
+    // re-zeroing writes), so running it on the zeroed instance when `hk`
+    // goes out of scope is sound. The layout is pinned by
+    // `hkdf_layout_is_the_reviewed_one`.
     unsafe { zeroize::zeroize_flat_type(hk as *mut Hkdf<Sha256>) }
 }
 
@@ -475,7 +486,7 @@ pub fn knock_mac(
     issued_hour: u64,
 ) -> Result<[u8; 32], KeyAuthError> {
     let mut mac =
-        <HmacSha256 as Mac>::new_from_slice(k_mac).map_err(|_| KeyAuthError::BadLength)?;
+        <HmacSha256 as KeyInit>::new_from_slice(k_mac).map_err(|_| KeyAuthError::BadLength)?;
     mac.update(&knock_mac_input(
         recipient_identity_key,
         sender,
@@ -495,7 +506,7 @@ pub fn knock_mac_flagged(
     flags: u8,
 ) -> Result<[u8; 32], KeyAuthError> {
     let mut mac =
-        <HmacSha256 as Mac>::new_from_slice(k_mac).map_err(|_| KeyAuthError::BadLength)?;
+        <HmacSha256 as KeyInit>::new_from_slice(k_mac).map_err(|_| KeyAuthError::BadLength)?;
     mac.update(&knock_mac_input(
         recipient_identity_key,
         sender,
@@ -517,7 +528,7 @@ pub fn verify_knock_mac_flagged(
     tag: &[u8],
 ) -> Result<(), KeyAuthError> {
     let mut mac =
-        <HmacSha256 as Mac>::new_from_slice(k_mac).map_err(|_| KeyAuthError::BadLength)?;
+        <HmacSha256 as KeyInit>::new_from_slice(k_mac).map_err(|_| KeyAuthError::BadLength)?;
     mac.update(&knock_mac_input(
         recipient_identity_key,
         sender,
@@ -538,7 +549,7 @@ pub fn verify_knock_mac(
     tag: &[u8],
 ) -> Result<(), KeyAuthError> {
     let mut mac =
-        <HmacSha256 as Mac>::new_from_slice(k_mac).map_err(|_| KeyAuthError::BadLength)?;
+        <HmacSha256 as KeyInit>::new_from_slice(k_mac).map_err(|_| KeyAuthError::BadLength)?;
     mac.update(&knock_mac_input(
         recipient_identity_key,
         sender,

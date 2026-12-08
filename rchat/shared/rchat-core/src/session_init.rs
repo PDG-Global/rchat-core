@@ -18,7 +18,7 @@
 
 use crate::crypto::RatchetHeader;
 use crate::kem::KEM_CT_LEN;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
@@ -46,7 +46,7 @@ pub enum SessionInitError {
 
 /// `HMAC-SHA256(HKDF-SHA256(salt = none, ikm = SK, info = "rchat/init-confirm/v3"), ct)`.
 ///
-/// The `hmac` crate (0.12) implements no `Zeroize`, so the HMAC state,
+/// The `hmac` crate (0.13) implements no `Zeroize`, so the HMAC state,
 /// which holds the key-derived pads, is built and dropped inside the
 /// closure `with_hkdf` runs: that frame's stack is overwritten afterwards
 /// (`scrub_stack`), as for the HKDF state. The derived key lives only in a
@@ -56,7 +56,7 @@ pub fn init_confirm(sk: &[u8; 32], ct: &[u8; KEM_CT_LEN]) -> [u8; 32] {
         let mut key = Zeroizing::new([0u8; 32]);
         hk.expand(INIT_CONFIRM_INFO, &mut key[..])
             .expect("32-byte HKDF output");
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key[..]).expect("any key length");
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&key[..]).expect("any key length");
         mac.update(ct);
         mac.finalize().into_bytes().into()
     })
@@ -142,7 +142,7 @@ mod tests {
         let hk = hkdf::Hkdf::<Sha256>::new(None, &sk);
         let mut k = [0u8; 32];
         hk.expand(b"rchat/init-confirm/v3", &mut k).unwrap();
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&k).unwrap();
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&k).unwrap();
         mac.update(&ct);
         let expected: [u8; 32] = mac.finalize().into_bytes().into();
         assert_eq!(init_confirm(&sk, &ct), expected);
