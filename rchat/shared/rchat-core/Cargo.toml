@@ -67,7 +67,7 @@ base64 = "0.22"
 sha2 = "0.10"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 hkdf = "0.12"
-hmac = "0.12"
+hmac = "0.13"
 constant_time_eq = "0.3"
 zeroize = "1.7"
 # ML-KEM-768 (FIPS 203) for the v3 hybrid handshake. Pinned exactly; `deterministic`
