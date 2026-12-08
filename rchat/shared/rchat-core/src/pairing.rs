@@ -1,6 +1,6 @@
 //! Pair secret, pair epoch and rotating pair tokens (protocol v3 §C.1).
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zeroize::Zeroizing;
@@ -41,7 +41,7 @@ pub fn pair_secret(sk: &[u8; 32]) -> Zeroizing<[u8; 32]> {
 /// has a fixed length per version (no pre-slot token was ever released),
 /// so a slot-less and a slotted input can never collide.
 pub fn pair_token(ps: &[u8; 32], e: PairEpoch, slot: u32) -> [u8; 32] {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(ps).expect("HMAC takes any key length");
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(ps).expect("HMAC takes any key length");
     mac.update(PAIR_TOKEN_LABEL);
     mac.update(&e.day.to_be_bytes());
     mac.update(&e.counter.to_be_bytes());
