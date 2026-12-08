@@ -116,9 +116,18 @@ struct Args {
     /// Accept-any: stop replying to one peer after this many replies;
     /// converts reply-flooding into silence for that peer only, everyone
     /// else keeps being served. Per run: the counter resets on each
-    /// re-arm, acceptable on a box that lives for days.
+    /// re-arm, acceptable on a box that lives for days. The welcome
+    /// sequence (see --accept-any-welcome) counts against the same
+    /// budget, so a peer's total outbound stays capped.
     #[arg(long, default_value_t = 200)]
     accept_any_max_replies: usize,
+    /// Accept-any: after a peer's session forms, send the canned welcome
+    /// sequence once (off by default). At most once per peer: recorded in
+    /// the state dir before sending, so a restart — even a crash-loop —
+    /// never re-sends. Only fires for peers that knocked and paired with
+    /// us, so it cannot reach strangers the contact has no card for.
+    #[arg(long)]
+    accept_any_welcome: bool,
 }
 
 /// Wait before disconnecting so our last delivered receipts leave: the
@@ -471,6 +480,75 @@ fn accept(me: &Peer, cards: &[Card], args: &Args, timeout: Duration) -> Result<b
 /// and re-pairs with them; a peer whose texts are waiting is adopted
 /// without a new knock. The caller's wrapper restarts this in a loop.
 /// `--send`/`--expect` do not apply here.
+/// Canned welcome lines for --accept-any-welcome, sent once per accepted
+/// peer: generic only — no hard-coded name (the contact's --name is what
+/// the peer sees), no links. Counts against accept_any_max_replies.
+const WELCOME_LINE_COUNT: usize = 4;
+
+fn welcome_lines(name: &str) -> [String; WELCOME_LINE_COUNT] {
+    [
+        "Welcome to the review demo.".to_string(),
+        format!("This message was sent automatically when you accepted the request from {name}."),
+        format!("Send any message here and {name} replies automatically."),
+        format!("You can block {name} from the contact page, and delete the account in Settings."),
+    ]
+}
+
+/// How much of the per-peer reply budget the welcome sequence consumes:
+/// its lines truncated to the budget. A pure function so the accounting
+/// can be tested without a relay.
+fn welcome_budget(max_replies: usize) -> usize {
+    WELCOME_LINE_COUNT.min(max_replies)
+}
+
+/// The serve loop's reply condition as a function, so the test asserts
+/// the loop's own rule instead of a copy: a peer keeps getting replies
+/// while its welcome plus its replies stay inside the per-peer cap.
+fn may_reply(count: usize, welcome_len: usize, max: usize) -> bool {
+    count + welcome_len < max
+}
+
+/// Identity keys (public, no credentials) of the peers the welcome already
+/// went out to, one per line. Persisted in the state dir so a restart —
+/// planned or a crash — never sends the welcome twice to the same peer.
+const WELCOMED_LOG: &str = "welcomed-peers.txt";
+
+fn load_welcomed(dir: &std::path::Path) -> Result<std::collections::HashSet<String>, String> {
+    let path = dir.join(WELCOMED_LOG);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(std::collections::HashSet::new())
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    Ok(text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Append a peer to the welcomed log BEFORE its welcome is sent: a crash
+/// mid-send then still counts as sent, so the welcome is at most once per
+/// peer no matter how the run ends. Created 0600 like the seed files.
+fn record_welcomed(dir: &std::path::Path, ik: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    let path = dir.join(WELCOMED_LOG);
+    let mut opts = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    writeln!(f, "{ik}").map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String> {
     let deadline = std::time::Instant::now() + timeout;
     let mut peers: HashMap<String, Card> = HashMap::new();
@@ -493,6 +571,15 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
     let mut seen_requests = 0usize;
     let mut sent_ids: Vec<String> = Vec::new();
     let mut capped: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Peers the welcome already went out to: never re-sent, but their
+    // share of the reply budget stays reserved on every later pass.
+    // Loaded from the state dir so a restart (planned or crash-loop)
+    // never re-sends; without a state dir, once per run is all we can
+    // promise.
+    let mut welcomed: std::collections::HashSet<String> = match &args.state_dir {
+        Some(dir) => load_welcomed(dir)?,
+        None => std::collections::HashSet::new(),
+    };
     loop {
         // 1. New knocks: pin from the request, mark the intro seen.
         let reqs = me.snapshot(|r| r.requests.clone());
@@ -624,15 +711,67 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
                 established.insert(ik.clone(), ());
                 result("established", ik);
             }
+            // Canned welcome, once per peer on its first established
+            // session — and at most once ever: with a state dir the peer
+            // is appended to welcomed-peers.txt BEFORE the send, so a
+            // crash mid-send still never re-sends; a failed record write
+            // means no welcome this pass (replies still work). Same
+            // per-peer budget as replies, and the same send-failure rule:
+            // log it, stop replying to this peer, keep serving everyone
+            // else.
+            let mut welcome_len = 0usize;
+            if args.accept_any_welcome
+                && established.contains_key(ik)
+                && !welcomed.contains(ik)
+            {
+                let recorded = match &args.state_dir {
+                    Some(dir) => match record_welcomed(dir, ik) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            result("welcome_record_failed", ik);
+                            eprintln!(
+                                "recording welcomed peer {} failed: {e}",
+                                &ik[..8.min(ik.len())]
+                            );
+                            false
+                        }
+                    },
+                    None => true,
+                };
+                if recorded {
+                    welcomed.insert(ik.clone());
+                    for line in welcome_lines(&me.name)
+                        .iter()
+                        .take(welcome_budget(args.accept_any_max_replies))
+                    {
+                        match me.send(card, line) {
+                            Ok(id) => {
+                                welcome_len += 1;
+                                sent_ids.push(id);
+                            }
+                            Err(e) => {
+                                result("send_failed", ik);
+                                eprintln!("welcome send failed for {}: {e}", &ik[..8.min(ik.len())]);
+                                send_failed.insert(ik.clone());
+                                break;
+                            }
+                        }
+                    }
+                    result("welcomed", ik);
+                }
+            } else if welcomed.contains(ik) {
+                welcome_len = welcome_budget(args.accept_any_max_replies);
+            }
             let count = answered.entry(ik.clone()).or_insert(0);
             // Per-peer reply cap: past it the peer goes silent (its texts
             // are still received), everyone else keeps being served. A peer
             // whose send already failed is skipped for good: count stays at
             // the replies actually sent, so the result tally is not inflated
-            // and we never retry (and re-log) on each new text.
+            // and we never retry (and re-log) on each new text. The welcome
+            // consumes the same budget.
             while !send_failed.contains(ik)
                 && *count < total
-                && *count < args.accept_any_max_replies
+                && may_reply(*count, welcome_len, args.accept_any_max_replies)
             {
                 match me.send(card, &format!("msg-{} from {}", *count + 1, me.name)) {
                     Ok(id) => {
@@ -650,7 +789,7 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
                     }
                 }
             }
-            if total > args.accept_any_max_replies && capped.insert(ik.clone()) {
+            if total + welcome_len > args.accept_any_max_replies && capped.insert(ik.clone()) {
                 result("reply_cap_reached", ik);
             }
         }
@@ -1287,6 +1426,78 @@ mod tests {
 
     fn key64(c: char) -> String {
         c.to_string().repeat(64)
+    }
+
+    #[test]
+    fn welcome_lines_are_generic_and_linkless() {
+        let lines = super::welcome_lines("TestContact");
+        assert_eq!(lines.len(), super::WELCOME_LINE_COUNT);
+        for line in &lines {
+            assert!(!line.contains("http"), "no links in {line}");
+        }
+        // The contact name comes from --name, nothing hard-coded: every
+        // line that names the contact uses what was passed in.
+        assert!(lines[1].contains("TestContact"));
+        assert!(lines[2].contains("TestContact"));
+        assert!(lines[3].contains("TestContact"));
+    }
+
+    #[test]
+    fn welcomed_record_survives_a_restart_and_stays_0600() {
+        let dir = std::env::temp_dir().join(format!("rchat-welcomed-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ik = key64('a');
+        // Run 1: the peer is not yet recorded, so it is recorded BEFORE
+        // its welcome is sent — a crash mid-send then still never
+        // re-sends.
+        assert!(super::load_welcomed(&dir).unwrap().is_empty());
+        super::record_welcomed(&dir, &ik).unwrap();
+        // Run 2 with the same state dir: the peer loads as welcomed, so
+        // nothing is sent to it.
+        let run2 = super::load_welcomed(&dir).unwrap();
+        assert!(run2.contains(&ik), "second run sends nothing");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let mode = std::fs::metadata(dir.join(super::WELCOMED_LOG))
+                .unwrap()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "welcomed-peers.txt is 0600");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The serve loop's own reply rule (super::may_reply): replies run
+    // while welcome + replies stay under the cap. The welcome can never
+    // overflow the budget, and replies stop at max − welcome_len, so a
+    // peer's total outbound stays capped no matter how the two mix.
+    #[test]
+    fn welcome_consumes_the_same_per_peer_reply_budget() {
+        for max in [0usize, 1, 2, 3, 4, 5, 200] {
+            let wl = super::welcome_budget(max);
+            assert!(
+                wl <= super::WELCOME_LINE_COUNT,
+                "never more lines than the welcome has"
+            );
+            assert!(wl <= max, "welcome never overflows the budget");
+            let mut replies = 0usize;
+            while super::may_reply(replies, wl, max) {
+                replies += 1;
+            }
+            assert!(replies + wl <= max, "welcome + replies stay capped (max={max})");
+            if max > super::WELCOME_LINE_COUNT {
+                assert_eq!(wl, super::WELCOME_LINE_COUNT, "full sequence fits (max={max})");
+                assert_eq!(
+                    replies,
+                    max - super::WELCOME_LINE_COUNT,
+                    "replies get the remainder"
+                );
+            } else {
+                assert_eq!(wl, max, "welcome fills the whole budget (max={max})");
+                assert_eq!(replies, 0, "no budget left for replies");
+            }
+        }
     }
 
     #[test]
