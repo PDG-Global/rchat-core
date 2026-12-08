@@ -14,7 +14,11 @@ Security fixes go into the latest release of each part of rChat:
 
 **Please do NOT report security vulnerabilities through public GitHub issues.**
 
-Report them by email to:
+Report them privately on GitHub:
+
+**https://github.com/PDG-Global/rchat-core/security/advisories/new**
+
+Or by email to:
 
 **security@pdg-global.com**
 
@@ -74,8 +78,8 @@ In short: messages are end-to-end encrypted and the relay passes on ciphertext i
 
 ## Contact
 
-- **Security issues**: security@pdg-global.com
-- **General questions**: https://github.com/PDG-Global/rchat-core/discussions
+- **Security issues**: https://github.com/PDG-Global/rchat-core/security/advisories/new or security@pdg-global.com
+- **General questions**: https://github.com/PDG-Global/rchat-core/issues
 - **Website**: https://r-chat.net
 
 ---
