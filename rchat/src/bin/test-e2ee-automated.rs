@@ -116,9 +116,17 @@ struct Args {
     /// Accept-any: stop replying to one peer after this many replies;
     /// converts reply-flooding into silence for that peer only, everyone
     /// else keeps being served. Per run: the counter resets on each
-    /// re-arm, acceptable on a box that lives for days.
+    /// re-arm, acceptable on a box that lives for days. The welcome
+    /// sequence (see --accept-any-welcome) counts against the same
+    /// budget, so a peer's total outbound stays capped.
     #[arg(long, default_value_t = 200)]
     accept_any_max_replies: usize,
+    /// Accept-any: after a peer's session forms, send the canned WELCOME
+    /// sequence once (off by default). Only fires for peers that knocked
+    /// and paired with us, so it cannot reach strangers the contact has
+    /// no card for.
+    #[arg(long)]
+    accept_any_welcome: bool,
 }
 
 /// Wait before disconnecting so our last delivered receipts leave: the
@@ -471,6 +479,23 @@ fn accept(me: &Peer, cards: &[Card], args: &Args, timeout: Duration) -> Result<b
 /// and re-pairs with them; a peer whose texts are waiting is adopted
 /// without a new knock. The caller's wrapper restarts this in a loop.
 /// `--send`/`--expect` do not apply here.
+/// Canned welcome sent once per accepted peer with --accept-any-welcome:
+/// generic only — no real names, no links. Counts against
+/// accept_any_max_replies.
+const WELCOME: [&str; 4] = [
+    "Welcome to the review demo.",
+    "This message was sent automatically when you accepted the request from Demo.",
+    "Send any message here and Demo replies automatically.",
+    "You can block Demo from the contact page, and delete the account in Settings.",
+];
+
+/// How much of the per-peer reply budget the welcome sequence consumes:
+/// its lines truncated to the budget. A pure function so the accounting
+/// can be tested without a relay.
+fn welcome_budget(max_replies: usize) -> usize {
+    WELCOME.len().min(max_replies)
+}
+
 fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String> {
     let deadline = std::time::Instant::now() + timeout;
     let mut peers: HashMap<String, Card> = HashMap::new();
@@ -493,6 +518,9 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
     let mut seen_requests = 0usize;
     let mut sent_ids: Vec<String> = Vec::new();
     let mut capped: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Peers the welcome already went out to: never re-sent, but their
+    // share of the reply budget stays reserved on every later pass.
+    let mut welcomed: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
         // 1. New knocks: pin from the request, mark the intro seen.
         let reqs = me.snapshot(|r| r.requests.clone());
@@ -624,15 +652,47 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
                 established.insert(ik.clone(), ());
                 result("established", ik);
             }
+            // Canned welcome, once per peer, on its first established
+            // session: same per-peer budget as replies, so a peer's total
+            // outbound stays capped. The send-failure rule is the replies'
+            // one: log it, stop replying to this peer, keep serving
+            // everyone else.
+            let mut welcome_len = 0usize;
+            if args.accept_any_welcome
+                && established.contains_key(ik)
+                && welcomed.insert(ik.clone())
+            {
+                for line in WELCOME
+                    .iter()
+                    .take(welcome_budget(args.accept_any_max_replies))
+                {
+                    match me.send(card, line) {
+                        Ok(id) => {
+                            welcome_len += 1;
+                            sent_ids.push(id);
+                        }
+                        Err(e) => {
+                            result("send_failed", ik);
+                            eprintln!("welcome send failed for {}: {e}", &ik[..8.min(ik.len())]);
+                            send_failed.insert(ik.clone());
+                            break;
+                        }
+                    }
+                }
+                result("welcomed", ik);
+            } else if welcomed.contains(ik) {
+                welcome_len = welcome_budget(args.accept_any_max_replies);
+            }
             let count = answered.entry(ik.clone()).or_insert(0);
             // Per-peer reply cap: past it the peer goes silent (its texts
             // are still received), everyone else keeps being served. A peer
             // whose send already failed is skipped for good: count stays at
             // the replies actually sent, so the result tally is not inflated
-            // and we never retry (and re-log) on each new text.
+            // and we never retry (and re-log) on each new text. The welcome
+            // consumes the same budget.
             while !send_failed.contains(ik)
                 && *count < total
-                && *count < args.accept_any_max_replies
+                && *count + welcome_len < args.accept_any_max_replies
             {
                 match me.send(card, &format!("msg-{} from {}", *count + 1, me.name)) {
                     Ok(id) => {
@@ -650,7 +710,7 @@ fn accept_any(me: &Peer, args: &Args, timeout: Duration) -> Result<bool, String>
                     }
                 }
             }
-            if total > args.accept_any_max_replies && capped.insert(ik.clone()) {
+            if total + welcome_len > args.accept_any_max_replies && capped.insert(ik.clone()) {
                 result("reply_cap_reached", ik);
             }
         }
@@ -1287,6 +1347,39 @@ mod tests {
 
     fn key64(c: char) -> String {
         c.to_string().repeat(64)
+    }
+
+    #[test]
+    fn welcome_lines_are_generic_and_linkless() {
+        assert_eq!(super::WELCOME.len(), 4);
+        for line in super::WELCOME {
+            assert!(!line.contains("http"), "no links in {line}");
+        }
+    }
+
+    // The serve loop's accounting rule, mirrored: replies run while
+    // `count + welcome_len < max`. The welcome can never overflow the
+    // budget, and replies stop at max − welcome_len, so a peer's total
+    // outbound stays capped no matter how the two mix.
+    #[test]
+    fn welcome_consumes_the_same_per_peer_reply_budget() {
+        for max in [0usize, 1, 2, 3, 4, 5, 200] {
+            let wl = super::welcome_budget(max);
+            assert!(wl <= super::WELCOME.len(), "never more lines than WELCOME has");
+            assert!(wl <= max, "welcome never overflows the budget");
+            let mut replies = 0usize;
+            while replies + wl < max {
+                replies += 1;
+            }
+            assert!(replies + wl <= max, "welcome + replies stay capped (max={max})");
+            if max > super::WELCOME.len() {
+                assert_eq!(wl, super::WELCOME.len(), "full sequence fits (max={max})");
+                assert_eq!(replies, max - super::WELCOME.len(), "replies get the remainder");
+            } else {
+                assert_eq!(wl, max, "welcome fills the whole budget (max={max})");
+                assert_eq!(replies, 0, "no budget left for replies");
+            }
+        }
     }
 
     #[test]
