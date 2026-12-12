@@ -1,3 +1,21 @@
+// Copyright (C) 2024-2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rChat.
+//
+// rChat is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rChat is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rChat.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Ratchet plaintext padding (spec §5.6): ISO/IEC 7816-4 (0x80 then zeros)
 //! up to 256 B, 1 KiB, 4 KiB, 16 KiB, then multiples of 64 KiB, so message
 //! and receipt sizes reveal only their bucket. Knocks are never padded here.
