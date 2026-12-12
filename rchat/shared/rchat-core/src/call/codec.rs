@@ -1,3 +1,21 @@
+// Copyright (C) 2024-2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rChat.
+//
+// rChat is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rChat is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rChat.  If not, see <https://www.gnu.org/licenses/>.
+
 //! The voice codec (spec §6) behind a trait, so it can be swapped later
 //! (owner decision 2026-10-26: libopus now, maybe an in-house port later).
 //! Fixed-size buffers only: nothing allocates per frame. libopus is behind
