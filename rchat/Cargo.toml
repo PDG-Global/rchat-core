@@ -116,7 +116,7 @@ x509-parser = "0.18"
 # quinn = { version = "0.11", features = ["rustls", "ring"] }
 
 # TOML parsing
-toml = "0.8"
+toml = "1.2"
 
 # `--print-invite` draws the invite's QR code in the terminal. Project
 # Nayuki's reference encoder: no dependencies, no unsafe code.
